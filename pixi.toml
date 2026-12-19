@@ -1,0 +1,24 @@
+[workspace]
+name = "render-atoms"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
+
+[dependencies]
+python = ">=3.11"
+# Optional: only if you want ffmpeg managed by pixi instead of the system binary
+# ffmpeg = "*"
+
+[pypi-dependencies]
+render-atoms = { path = ".", editable = true }
+
+[feature.gui.pypi-dependencies]
+render-atoms = { path = ".", editable = true, extras = ["gui"] }
+
+[environments]
+default = { solve-group = "default" }
+gui = { features = ["gui"], solve-group = "default" }
+
+[tasks]
+render = "render-atoms"
+gui = "render-atoms-gui"
+
