@@ -1,0 +1,843 @@
+#!/usr/bin/env python3
+"""Interactive offscreen VTK live preview renderer for render_atoms.gui.
+
+Uses VTK offscreen rendering into an in-memory QImage served via QQuickImageProvider,
+so it works cleanly on Wayland, X11, and headless offscreen Qt without OpenGL
+context conflicts against Qt Quick's RHI backend.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from PySide6.QtCore import QSize
+from PySide6.QtGui import QImage
+from PySide6.QtQuick import QQuickImageProvider
+
+from . import core as rm
+
+try:
+    from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
+    from vtkmodules.vtkCommonCore import VTK_FLOAT, vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkImageData, vtkPolyData
+    from vtkmodules.vtkCommonMath import vtkMatrix4x4
+    from vtkmodules.vtkFiltersCore import vtkTubeFilter
+    from vtkmodules.vtkFiltersSources import vtkSphereSource
+    from vtkmodules.vtkRenderingCore import (
+        vtkActor,
+        vtkGlyph3DMapper,
+        vtkLight,
+        vtkPolyDataMapper,
+        vtkRenderer,
+        vtkRenderWindow,
+        vtkTexture,
+        vtkWindowToImageFilter,
+    )
+    # Register OpenGL2 object factories (required for modular VTK imports)
+    import vtkmodules.vtkInteractionStyle  # noqa: F401
+    import vtkmodules.vtkRenderingFreeType  # noqa: F401
+    import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+
+    VTK_AVAILABLE = True
+except Exception:  # pragma: no cover
+    VTK_AVAILABLE = False
+
+
+def _linear_to_srgb(val: float) -> float:
+    c = max(0.0, min(1.0, float(val)))
+    if c <= 0.0031308:
+        return 12.92 * c
+    return 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def _linear_rgb_to_srgb(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (_linear_to_srgb(rgb[0]), _linear_to_srgb(rgb[1]), _linear_to_srgb(rgb[2]))
+
+
+def _material_phong(preset: str, is_metal: bool) -> dict[str, float]:
+    """Approximate Blender Principled/Glass material presets using VTK Phong terms."""
+    p = preset.strip().lower()
+    if p == "glossy":
+        return {"ambient": 0.16, "diffuse": 0.78, "specular": 0.65, "specular_power": 50.0, "opacity": 1.0, "tint_spec": 0.0}
+    if p == "satin":
+        return {"ambient": 0.18, "diffuse": 0.78, "specular": 0.35, "specular_power": 22.0, "opacity": 1.0, "tint_spec": 0.15 if is_metal else 0.0}
+    if p == "matte":
+        return {"ambient": 0.24, "diffuse": 0.85, "specular": 0.05, "specular_power": 6.0, "opacity": 1.0, "tint_spec": 0.0}
+    if p == "metallic":
+        return {"ambient": 0.14, "diffuse": 0.55, "specular": 0.95, "specular_power": 75.0, "opacity": 1.0, "tint_spec": 0.85}
+    if p == "glass":
+        return {"ambient": 0.14, "diffuse": 0.62, "specular": 0.95, "specular_power": 110.0, "opacity": 0.68, "tint_spec": 0.15}
+    # Default: "shiny"
+    if is_metal:
+        return {"ambient": 0.14, "diffuse": 0.64, "specular": 0.90, "specular_power": 70.0, "opacity": 1.0, "tint_spec": 0.65}
+    return {"ambient": 0.16, "diffuse": 0.76, "specular": 0.72, "specular_power": 60.0, "opacity": 1.0, "tint_spec": 0.0}
+
+
+def _resolve_preview_frame_index(frame_spec: Optional[str]) -> str:
+    """Resolve a frame index/slice to a single frame index for fast live preview."""
+    if frame_spec is None or not str(frame_spec).strip():
+        return "0"
+    s = str(frame_spec).strip()
+    if ":" not in s:
+        return s
+    parts = s.split(":")
+    start = parts[0].strip() if len(parts) >= 1 else ""
+    if start:
+        return start
+    return "0"
+
+
+def _apply_pbr_material(prop, srgb_rgb: tuple[float, float, float], style: dict[str, Any], preset: str) -> None:
+    """Apply VTK 9.x PBR material driven directly by render_atoms.py element_styles."""
+    prop.SetInterpolationToPBR()
+    prop.SetColor(*srgb_rgb)
+    prop.SetMetallic(max(0.0, min(1.0, float(style.get("metallic", 0.0)))))
+    prop.SetRoughness(max(0.04, min(1.0, float(style.get("roughness", 0.12)))))
+    prop.SetCoatStrength(max(0.0, min(1.0, float(style.get("coat_weight", 0.0)))))
+    prop.SetCoatRoughness(max(0.02, min(1.0, float(style.get("coat_roughness", 0.04)))))
+    if preset.strip().lower() == "glass" or style.get("shader") == "glass":
+        prop.SetOpacity(0.58)
+    else:
+        prop.SetOpacity(1.0)
+
+
+def _apply_plain_material(prop, srgb_rgb: tuple[float, float, float]) -> None:
+    """Clean low-glare diffuse shading when material reflection is disabled."""
+    prop.SetInterpolationToPhong()
+    prop.SetColor(*srgb_rgb)
+    prop.SetAmbient(0.24)
+    prop.SetDiffuse(0.84)
+    prop.SetSpecular(0.08)
+    prop.SetSpecularPower(10.0)
+    prop.SetSpecularColor(1.0, 1.0, 1.0)
+    prop.SetOpacity(1.0)
+
+
+def _build_studio_ibl_texture(scale: float = 1.0) -> vtkTexture:
+    """Create a smooth equirectangular linear float studio softbox texture for clean PBR reflections."""
+    h, w = 128, 256
+    ys = np.linspace(1.0, -1.0, h)
+    # Smooth broad studio dome gradient (avoids harsh zebra banding on metallic spheres)
+    stops = [
+        (-1.0, (0.20, 0.24, 0.30)),
+        (-0.55, (0.34, 0.39, 0.48)),
+        (-0.15, (0.58, 0.64, 0.74)),
+        (0.15, (0.86, 0.90, 0.96)),
+        (0.45, (0.62, 0.68, 0.78)),
+        (0.75, (1.00, 0.98, 0.94)),
+        (1.0, (0.82, 0.85, 0.90)),
+    ]
+    xp = [s[0] for s in stops]
+    img_f = np.zeros((h, w, 3), dtype=np.float32)
+    for ch in range(3):
+        fp = [s[1][ch] for s in stops]
+        col = np.interp(ys, xp, fp).astype(np.float32)
+        img_f[:, :, ch] = col[:, None] * float(scale)
+
+    img_data = vtkImageData()
+    img_data.SetDimensions(w, h, 1)
+    vtk_arr = numpy_to_vtk(img_f.reshape(-1, 3), deep=True, array_type=VTK_FLOAT)
+    vtk_arr.SetNumberOfComponents(3)
+    img_data.GetPointData().SetScalars(vtk_arr)
+
+    tex = vtkTexture()
+    tex.SetInputData(img_data)
+    tex.SetColorModeToDirectScalars()
+    tex.MipmapOn()
+    tex.InterpolateOn()
+    return tex
+
+
+def _make_tube_actor(
+    segments: list[tuple[list[float], list[float]]],
+    radius: float,
+    sides: int = 12,
+) -> Optional[vtkActor]:
+    if not segments:
+        return None
+    n_seg = len(segments)
+    pts_arr = np.empty((n_seg * 2, 3), dtype=np.float64)
+    for k, (p1, p2) in enumerate(segments):
+        pts_arr[2 * k] = p1
+        pts_arr[2 * k + 1] = p2
+
+    vtk_pts = vtkPoints()
+    vtk_pts.SetData(numpy_to_vtk(pts_arr, deep=True))
+
+    # VTK cell array connectivity layout: [2, 0, 1, 2, 2, 3, ...]
+    conn = np.empty((n_seg, 3), dtype=np.int64)
+    conn[:, 0] = 2
+    conn[:, 1] = np.arange(0, 2 * n_seg, 2, dtype=np.int64)
+    conn[:, 2] = np.arange(1, 2 * n_seg, 2, dtype=np.int64)
+    lines = vtkCellArray()
+    lines.SetCells(n_seg, numpy_to_vtkIdTypeArray(conn.ravel(), deep=True))
+
+    poly = vtkPolyData()
+    poly.SetPoints(vtk_pts)
+    poly.SetLines(lines)
+
+    tube = vtkTubeFilter()
+    tube.SetInputData(poly)
+    tube.SetRadius(radius)
+    tube.SetNumberOfSides(sides)
+    tube.CappingOff()
+    tube.Update()
+
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputConnection(tube.GetOutputPort())
+    mapper.ScalarVisibilityOff()
+
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    return actor
+
+
+def _make_sphere_glyph_actor(
+    positions: list[list[float]],
+    radius: float,
+    theta_res: int = 24,
+    phi_res: int = 16,
+) -> Optional[vtkActor]:
+    if not positions:
+        return None
+    pts_arr = np.asarray(positions, dtype=np.float64)
+    vtk_pts = vtkPoints()
+    vtk_pts.SetData(numpy_to_vtk(pts_arr, deep=True))
+
+    poly = vtkPolyData()
+    poly.SetPoints(vtk_pts)
+
+    sphere = vtkSphereSource()
+    sphere.SetRadius(radius)
+    sphere.SetThetaResolution(theta_res)
+    sphere.SetPhiResolution(phi_res)
+    sphere.Update()
+
+    mapper = vtkGlyph3DMapper()
+    mapper.SetInputData(poly)
+    mapper.SetSourceConnection(sphere.GetOutputPort())
+    mapper.ScalingOff()
+    mapper.ScalarVisibilityOff()
+
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    return actor
+
+
+class VtkImageProvider(QQuickImageProvider):
+    """Serves the latest offscreen-rendered VTK QImage to QML via image://vtk/..."""
+
+    def __init__(self) -> None:
+        super().__init__(QQuickImageProvider.ImageType.Image)
+        self._image = QImage(320, 240, QImage.Format.Format_RGB888)
+        self._image.fill(0xF8FAFC)
+
+    def set_image(self, image: QImage) -> None:
+        self._image = image
+
+    def requestImage(self, _id: str, size: QSize, _requested_size: QSize) -> QImage:  # noqa: N802
+        img = self._image
+        if size is not None:
+            size.setWidth(img.width())
+            size.setHeight(img.height())
+        return img
+
+
+class VtkStructureRenderer:
+    """Cached offscreen VTK renderer matching render_atoms.py geometry, camera, and lights."""
+
+    def __init__(self) -> None:
+        if not VTK_AVAILABLE:
+            raise RuntimeError("VTK is not installed in this Python environment.")
+
+        self._renderer = vtkRenderer()
+        self._renderer.SetUseDepthPeeling(False)
+        self._renderer.AutomaticLightCreationOff()
+
+        self._rw = vtkRenderWindow()
+        self._rw.SetOffScreenRendering(True)
+        self._rw.SetMultiSamples(4)
+        self._rw.SetSize(640, 480)
+        self._rw.AddRenderer(self._renderer)
+
+        self._w2i = vtkWindowToImageFilter()
+        self._w2i.SetInput(self._rw)
+        self._w2i.SetInputBufferTypeToRGB()
+        self._w2i.ReadFrontBufferOff()
+
+        self._traj_key: Optional[tuple[Any, ...]] = None
+        self._atoms_list: list[Any] = []
+        self._global_nonp_center: Optional[np.ndarray] = None
+        self._global_bbox_r: float = 1.0
+        self._frame_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._actors_key: Optional[tuple[Any, ...]] = None
+        self._actors: list[vtkActor] = []
+        self._gizmo_actors: list[vtkActor] = []
+        self._ibl_scale_cached: Optional[float] = None
+        self._active_size: tuple[int, int] = (640, 480)
+
+    def _ensure_trajectory(self, cfg: rm.RenderConfig) -> tuple[tuple[Any, ...], int]:
+        input_path = Path(cfg.input_file).expanduser().resolve()
+        if not input_path.is_file():
+            raise FileNotFoundError(f"Structure file not found: {input_path}")
+
+        mtime = input_path.stat().st_mtime_ns
+        frame_spec = (cfg.frame or "").strip()
+        traj_key = (str(input_path), mtime, frame_spec)
+
+        if traj_key != self._traj_key or not self._atoms_list:
+            from ase.io import read as ase_read
+
+            ase_index = rm._parse_frame_index(frame_spec or None)
+            loaded = ase_read(str(input_path), index=ase_index)
+            atoms_list = loaded if isinstance(loaded, list) else [loaded]
+            if not atoms_list:
+                raise ValueError(f"No structures found in {input_path} for frame={frame_spec!r}.")
+            for i, at in enumerate(atoms_list):
+                if len(at) == 0:
+                    raise ValueError(f"Structure in {input_path} (frame {i}) contains zero atoms.")
+
+            # Consistent centering for non-periodic trajectories across playback
+            non_p_mins = []
+            non_p_maxs = []
+            max_r = 1.0
+            for at in atoms_list:
+                cell = np.array(at.get_cell(), dtype=float)
+                has_cell = bool(np.any(at.pbc)) and abs(float(np.linalg.det(cell))) > 1e-6
+                pos = np.array(at.get_positions(), dtype=float)
+                if has_cell:
+                    center = 0.5 * (cell[0] + cell[1] + cell[2])
+                    corners = np.array(
+                        [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+                        dtype=float,
+                    ) @ cell - center
+                    max_r = max(max_r, float(np.max(np.linalg.norm(corners, axis=1))))
+                else:
+                    non_p_mins.append(pos.min(axis=0))
+                    non_p_maxs.append(pos.max(axis=0))
+
+            global_nonp_center = None
+            if non_p_mins:
+                gmin = np.min(np.vstack(non_p_mins), axis=0)
+                gmax = np.max(np.vstack(non_p_maxs), axis=0)
+                global_nonp_center = 0.5 * (gmin + gmax)
+                for at in atoms_list:
+                    cell = np.array(at.get_cell(), dtype=float)
+                    has_cell = bool(np.any(at.pbc)) and abs(float(np.linalg.det(cell))) > 1e-6
+                    if not has_cell:
+                        rel = np.array(at.get_positions(), dtype=float) - global_nonp_center
+                        max_r = max(max_r, float(np.max(np.linalg.norm(rel, axis=1))) + 1.5)
+
+            self._traj_key = traj_key
+            self._atoms_list = atoms_list
+            self._global_nonp_center = global_nonp_center
+            self._global_bbox_r = max_r
+            self._frame_cache.clear()
+            self._actors_key = None
+
+        return traj_key, len(self._atoms_list)
+
+    def _ensure_frame(self, cfg: rm.RenderConfig, frame_idx: int) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        repeat = tuple(cfg.repeat) if cfg.repeat is not None else None
+        bond_scale = round(float(cfg.bond_scale), 4)
+        boundary = cfg.boundary
+        fkey = (frame_idx, repeat, bond_scale, boundary)
+        cached = self._frame_cache.get(fkey)
+        if cached is not None:
+            return fkey, cached
+
+        rf = rm._extract_frame_raw(
+            self._atoms_list[frame_idx],
+            repeat=repeat,
+            bond_scale=float(cfg.bond_scale),
+            boundary_mode=boundary,
+        )
+        cell = rf["cell"]
+        corners_frac = np.array(
+            [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+            dtype=float,
+        )
+        unit_cell_edges = [
+            [0, 1], [1, 2], [2, 3], [3, 0],
+            [4, 5], [5, 6], [6, 7], [7, 4],
+            [0, 4], [1, 5], [2, 6], [3, 7],
+        ]
+        if rf["has_cell"]:
+            center = 0.5 * (cell[0] + cell[1] + cell[2])
+            cell_corners = corners_frac @ cell - center
+            cell_edges = unit_cell_edges
+        else:
+            center = self._global_nonp_center if self._global_nonp_center is not None else np.zeros(3)
+            cell_corners = np.zeros((0, 3), dtype=float)
+            cell_edges = []
+
+        pos_arr = rf["raw_pos"] - center
+        syms = rf["symbols"]
+        cut_arr = rf["cutoffs"]
+        home_indices = rf["home_indices"]
+        metal_has_ligand = rf["metal_has_ligand"]
+        n_expanded = len(syms)
+        bonds: list[dict] = []
+        if n_expanded > 1:
+            max_cut = float(2.0 * cut_arr.max())
+            try:
+                from scipy.spatial import cKDTree
+
+                candidate_pairs = sorted(cKDTree(pos_arr).query_pairs(r=max_cut))
+            except Exception:
+                diff = pos_arr[:, None, :] - pos_arr[None, :, :]
+                dist_mat = np.linalg.norm(diff, axis=-1)
+                upper = np.triu(np.ones((n_expanded, n_expanded), dtype=bool), k=1)
+                pi, pj = np.where(upper & (dist_mat > 1e-4) & (dist_mat <= max_cut))
+                candidate_pairs = list(zip(pi.tolist(), pj.tolist()))
+
+            for a, b in candidate_pairs:
+                dist = float(np.linalg.norm(pos_arr[a] - pos_arr[b]))
+                if dist <= 1e-4 or dist > float(cut_arr[a] + cut_arr[b]):
+                    continue
+                if syms[a] not in rm.NON_METALS and syms[b] not in rm.NON_METALS:
+                    if home_indices[a] in metal_has_ligand or home_indices[b] in metal_has_ligand:
+                        continue
+                bonds.append({"i": a, "j": b, "sym_i": syms[a], "sym_j": syms[b]})
+
+        max_atom_r = float(np.max(np.linalg.norm(pos_arr, axis=1) + 1.5)) if n_expanded else 1.0
+        max_cell_r = float(np.max(np.linalg.norm(cell_corners, axis=1))) if len(cell_corners) else 0.0
+        frame_bbox_r = max(1.0, max_atom_r, max_cell_r)
+
+        frame_dict = {
+            "has_cell": rf["has_cell"],
+            "atoms": [{"symbol": sym, "pos": [float(c) for c in pos]} for sym, pos in zip(syms, pos_arr)],
+            "bonds": bonds,
+            "cell_corners": [[float(c) for c in pt] for pt in cell_corners],
+            "cell_edges": cell_edges,
+            "bbox_radius": frame_bbox_r,
+        }
+        self._frame_cache[fkey] = frame_dict
+        return fkey, frame_dict
+
+    def _ensure_actors(
+        self,
+        cfg: rm.RenderConfig,
+        traj_key: tuple[Any, ...],
+        frame_key: tuple[Any, ...],
+        frame: dict[str, Any],
+        bbox_radius: float,
+        reflect_materials: bool = True,
+    ) -> None:
+        atom_overrides_items = tuple(sorted(cfg.atom_color.items()))
+        actors_key = (
+            traj_key,
+            frame_key,
+            cfg.color_scheme,
+            cfg.material,
+            atom_overrides_items,
+            bool(cfg.unit_cell),
+            bool(reflect_materials),
+        )
+        if actors_key == self._actors_key:
+            return
+
+        for actor in self._actors:
+            self._renderer.RemoveActor(actor)
+        self._actors.clear()
+
+        atoms = frame["atoms"]
+        bonds = frame["bonds"]
+        symbols = [a["symbol"] for a in atoms]
+
+        atom_color_overrides = rm._parse_atom_color_overrides(
+            [f"{el}={col}" for el, col in cfg.atom_color.items()]
+        )
+        element_styles = rm._build_element_styles(
+            symbols,
+            color_scheme=cfg.color_scheme,
+            material_preset=cfg.material,
+            atom_color_overrides=atom_color_overrides,
+        )
+
+        # Group atoms by element
+        atoms_by_el: dict[str, list[list[float]]] = {}
+        for a in atoms:
+            atoms_by_el.setdefault(a["symbol"], []).append(a["pos"])
+
+        # Slightly lower sphere tessellation for very large MOFs keeps dragging silky-smooth
+        n_atoms = len(atoms)
+        if n_atoms > 3500:
+            theta_res, phi_res, tube_sides = 14, 10, 8
+        elif n_atoms > 1200:
+            theta_res, phi_res, tube_sides = 18, 12, 10
+        else:
+            theta_res, phi_res, tube_sides = 24, 16, 12
+
+        for sym, pos_list in sorted(atoms_by_el.items()):
+            style = element_styles[sym]
+            actor = _make_sphere_glyph_actor(
+                pos_list,
+                radius=float(style["radius"]),
+                theta_res=theta_res,
+                phi_res=phi_res,
+            )
+            if actor is None:
+                continue
+            bc = style["base_color"]
+            srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+            if reflect_materials:
+                _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
+            else:
+                _apply_plain_material(actor.GetProperty(), srgb)
+            self._renderer.AddActor(actor)
+            self._actors.append(actor)
+
+        # Group two-tone half-bonds by element
+        bonds_by_el: dict[str, list[tuple[list[float], list[float]]]] = {}
+        for b in bonds:
+            pi = atoms[b["i"]]["pos"]
+            pj = atoms[b["j"]]["pos"]
+            mid = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])]
+            bonds_by_el.setdefault(b["sym_i"], []).append((pi, mid))
+            bonds_by_el.setdefault(b["sym_j"], []).append((mid, pj))
+
+        for sym, segs in sorted(bonds_by_el.items()):
+            actor = _make_tube_actor(segs, radius=float(rm.BOND_RADIUS), sides=tube_sides)
+            if actor is None:
+                continue
+            style = element_styles.get(sym)
+            if style is not None:
+                bc = style["base_color"]
+                srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+            else:
+                srgb = (0.55, 0.60, 0.68)
+                style = {"metallic": 0.45, "roughness": 0.14, "coat_weight": 0.70, "coat_roughness": 0.04, "shader": "principled"}
+            if reflect_materials:
+                _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
+            else:
+                _apply_plain_material(actor.GetProperty(), srgb)
+            self._renderer.AddActor(actor)
+            self._actors.append(actor)
+
+        # Unit cell wireframe matching render_atoms._build_unit_cell
+        corners = frame["cell_corners"]
+        edges = frame["cell_edges"]
+        if cfg.unit_cell and corners and edges:
+            edge_radius = max(0.025, min(0.09, 0.0025 * bbox_radius))
+            edge_segs = [(corners[ia], corners[ib]) for ia, ib in edges]
+            cell_actor = _make_tube_actor(edge_segs, radius=edge_radius, sides=8)
+            if cell_actor is not None:
+                srgb = _linear_rgb_to_srgb((0.82, 0.64, 0.30))
+                if reflect_materials:
+                    cell_style = {"metallic": 0.92, "roughness": 0.20, "coat_weight": 0.25, "coat_roughness": 0.06, "shader": "principled"}
+                    _apply_pbr_material(cell_actor.GetProperty(), srgb, cell_style, "metallic")
+                else:
+                    _apply_plain_material(cell_actor.GetProperty(), srgb)
+                self._renderer.AddActor(cell_actor)
+                self._actors.append(cell_actor)
+
+        self._actors_key = actors_key
+
+    def _apply_transform(self, rx_deg: float, ry_deg: float, rz_deg: float) -> None:
+        rot = rm._rotation_matrix_xyz(rx_deg, ry_deg, rz_deg)
+        mat = vtkMatrix4x4()
+        mat.Identity()
+        for r in range(3):
+            for c in range(3):
+                mat.SetElement(r, c, float(rot[r, c]))
+        for actor in self._actors:
+            actor.SetUserMatrix(mat)
+
+    def _apply_camera(
+        self,
+        bbox_radius: float,
+        view_dir: tuple[float, float, float],
+        projection: str,
+        width: int,
+        height: int,
+        zoom: float = 1.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        z = max(0.05, float(zoom))
+        cam = self._renderer.GetActiveCamera()
+        aspect = width / height if height else 1.0
+        half_fov_h = math.atan(18.0 / 60.0)
+        half_fov_v = math.atan(math.tan(half_fov_h) / aspect)
+        limiting_half_fov = min(half_fov_h, half_fov_v)
+        fill_factor = 0.96
+        distance = (bbox_radius / fill_factor) / math.sin(limiting_half_fov)
+
+        v = np.asarray(view_dir, dtype=float)
+        n = float(np.linalg.norm(v))
+        cam_front = v / n if n > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=float)
+
+        # Match Blender VESTA identity orientation when viewing along +c / -c
+        if cam_front[2] > 0.999999:
+            cam_up = np.array([0.0, 1.0, 0.0], dtype=float)
+            cam_right = np.array([1.0, 0.0, 0.0], dtype=float)
+        elif cam_front[2] < -0.999999:
+            cam_up = np.array([0.0, -1.0, 0.0], dtype=float)
+            cam_right = np.array([1.0, 0.0, 0.0], dtype=float)
+        else:
+            ref_up = np.array([0.0, 1.0, 0.0], dtype=float)
+            if abs(float(np.dot(cam_front, ref_up))) > 0.999:
+                ref_up = np.array([0.0, 0.0, 1.0], dtype=float)
+            cam_right = np.cross(ref_up, cam_front)
+            cam_right /= float(np.linalg.norm(cam_right))
+            cam_up = np.cross(cam_front, cam_right)
+            cam_up /= float(np.linalg.norm(cam_up))
+
+        cam_pos = cam_front * distance
+        cam.SetPosition(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
+        cam.SetFocalPoint(0.0, 0.0, 0.0)
+        cam.SetViewUp(float(cam_up[0]), float(cam_up[1]), float(cam_up[2]))
+        cam.SetClippingRange(max(0.01, bbox_radius * 0.005), max(500.0, bbox_radius * 20.0))
+
+        if projection == "orthographic":
+            cam.ParallelProjectionOn()
+            base_half_height = (bbox_radius / fill_factor) if aspect >= 1.0 else (bbox_radius / fill_factor) / aspect
+            cam.SetParallelScale(float(base_half_height / z))
+        else:
+            cam.ParallelProjectionOff()
+            zoomed_half_fov_v = math.atan(math.tan(half_fov_v) / z)
+            cam.SetViewAngle(float(math.degrees(2.0 * zoomed_half_fov_v)))
+
+        return cam_right, cam_up, cam_front
+
+    def _clear_gizmos(self) -> None:
+        for actor in self._gizmo_actors:
+            self._renderer.RemoveActor(actor)
+        self._gizmo_actors.clear()
+
+    def _build_light_gizmos(
+        self,
+        bbox_radius: float,
+        light_entries: list[tuple[np.ndarray, np.ndarray, tuple[float, float, float], float, str]],
+    ) -> None:
+        """Place unlit color-coded 3D spheres and aim rays showing each active light's direction."""
+        self._clear_gizmos()
+        if not light_entries:
+            return
+        r = bbox_radius
+        for loc, tgt, srgb, raw_intensity, name in light_entries:
+            vec = loc - tgt
+            norm = float(np.linalg.norm(vec))
+            if norm < 1e-6:
+                continue
+            dir_v = vec / norm
+            g_pos = dir_v * (0.94 * r)
+            aim_end = dir_v * (0.56 * r)
+
+            # Distinct outline tint on very bright lights so they remain crisp on white backgrounds
+            cr, cg, cb = srgb
+            lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+            if lum > 0.85:
+                marker_col = (0.95, 0.68, 0.12) if "key" in name.lower() else (0.35, 0.56, 0.88)
+            else:
+                marker_col = srgb
+
+            sphere_r = max(0.28, r * (0.042 + min(0.032, 0.004 * raw_intensity)))
+            sph = vtkSphereSource()
+            sph.SetCenter(float(g_pos[0]), float(g_pos[1]), float(g_pos[2]))
+            sph.SetRadius(sphere_r)
+            sph.SetThetaResolution(16)
+            sph.SetPhiResolution(12)
+            sph.Update()
+
+            mapper = vtkPolyDataMapper()
+            mapper.SetInputConnection(sph.GetOutputPort())
+            g_actor = vtkActor()
+            g_actor.SetMapper(mapper)
+            gp = g_actor.GetProperty()
+            gp.LightingOff()
+            gp.SetColor(*marker_col)
+            self._renderer.AddActor(g_actor)
+            self._gizmo_actors.append(g_actor)
+
+            # Aim ray pointing inward toward the molecule center
+            ray_actor = _make_tube_actor(
+                [(g_pos.tolist(), aim_end.tolist())],
+                radius=max(0.05, r * 0.008),
+                sides=6,
+            )
+            if ray_actor is not None:
+                rp = ray_actor.GetProperty()
+                rp.LightingOff()
+                rp.SetColor(*marker_col)
+                rp.SetOpacity(0.85)
+                self._renderer.AddActor(ray_actor)
+                self._gizmo_actors.append(ray_actor)
+
+    def _apply_lighting(
+        self,
+        bbox_radius: float,
+        cam_right: np.ndarray,
+        cam_up: np.ndarray,
+        cam_front: np.ndarray,
+        lighting: dict[str, Any],
+        reflect_materials: bool = True,
+        reflect_lights: bool = True,
+        show_lights: bool = False,
+    ) -> None:
+        self._renderer.RemoveAllLights()
+
+        az = math.radians(float(lighting.get("azimuth_deg", 0.0)))
+        el = math.radians(float(lighting.get("elevation_deg", 0.0)))
+        # Match Blender Euler((el, az, 0), "YXZ") applied to camera basis
+        rig_rot = rm._rotation_matrix_xyz(math.degrees(el), math.degrees(az), 0.0)
+        cam_basis = np.column_stack([cam_right, cam_up, cam_front])
+        basis = cam_basis @ rig_rot
+        r_vec, u_vec, f_vec = basis[:, 0], basis[:, 1], basis[:, 2]
+
+        exposure = float(lighting.get("exposure", -0.25))
+        ev_scale = max(0.05, min(6.0, 2.0 ** (exposure + 0.25)))
+        env_strength = float(lighting.get("env_strength", 1.15))
+
+        # Studio IBL environment texture for realistic PBR reflections
+        if reflect_materials:
+            ibl_mult = 0.62 if reflect_lights else 0.35
+            ibl_scale = round(max(0.05, min(3.5, ibl_mult * env_strength * ev_scale)), 2)
+            if self._ibl_scale_cached != ibl_scale:
+                tex = _build_studio_ibl_texture(scale=ibl_scale)
+                self._renderer.SetEnvironmentTexture(tex, False)
+                self._ibl_scale_cached = ibl_scale
+            self._renderer.UseImageBasedLightingOn()
+        else:
+            self._renderer.UseImageBasedLightingOff()
+
+        r = bbox_radius
+        gizmo_entries: list[tuple[np.ndarray, np.ndarray, tuple[float, float, float], float, str]] = []
+        for lt in lighting.get("lights", []):
+            space = str(lt.get("space", "camera")).lower()
+            lx, ly, lz = (float(x) for x in lt.get("location", (2.0, 1.8, 2.2)))
+            tx, ty, tz = (float(x) for x in lt.get("target", (0.0, 0.0, 0.0)))
+            if space == "world":
+                loc = rig_rot @ np.array([lx * r, ly * r, lz * r], dtype=float)
+                tgt = rig_rot @ np.array([tx * r, ty * r, tz * r], dtype=float)
+            else:
+                loc = r_vec * (lx * r) + u_vec * (ly * r) + f_vec * (lz * r)
+                tgt = r_vec * (tx * r) + u_vec * (ty * r) + f_vec * (tz * r)
+            col_lin = tuple(float(c) for c in lt.get("color", (1.0, 1.0, 1.0)))
+            srgb_col = _linear_rgb_to_srgb(col_lin)
+            raw_int = float(lt.get("intensity", 4.0))
+            gizmo_entries.append((loc, tgt, srgb_col, raw_int, str(lt.get("name", ""))))
+
+            if reflect_lights:
+                vtk_lt = vtkLight()
+                vtk_lt.SetLightTypeToSceneLight()
+                vtk_lt.SetPositional(False)
+                vtk_lt.SetPosition(float(loc[0]), float(loc[1]), float(loc[2]))
+                vtk_lt.SetFocalPoint(float(tgt[0]), float(tgt[1]), float(tgt[2]))
+                vtk_lt.SetColor(*srgb_col)
+                scale_k = 0.34 if reflect_materials else 0.14
+                intensity = raw_int * scale_k * ev_scale
+                vtk_lt.SetIntensity(min(4.0, max(0.0, intensity)))
+                self._renderer.AddLight(vtk_lt)
+
+        if reflect_lights:
+            # Subtle headlight ambient so reflection-only / dramatic rigs stay legible
+            amb_light = vtkLight()
+            amb_light.SetLightTypeToHeadlight()
+            amb_k = 0.14 if reflect_materials else 0.24
+            amb_light.SetIntensity(min(1.5, amb_k * env_strength * ev_scale))
+            amb_light.SetColor(0.96, 0.98, 1.0)
+            amb_light.SetPositional(False)
+            self._renderer.AddLight(amb_light)
+        else:
+            # Neutral uniform camera headlight when light reflection is disabled
+            neutral = vtkLight()
+            neutral.SetLightTypeToHeadlight()
+            neutral.SetIntensity(1.0)
+            neutral.SetColor(1.0, 1.0, 1.0)
+            neutral.SetPositional(False)
+            self._renderer.AddLight(neutral)
+
+        if show_lights:
+            self._build_light_gizmos(bbox_radius, gizmo_entries)
+        else:
+            self._clear_gizmos()
+
+    def _apply_background(self, bg: dict[str, Any]) -> None:
+        if bg["mode"] == "studio":
+            self._renderer.GradientBackgroundOn()
+            self._renderer.SetBackground(0.08, 0.11, 0.17)
+            self._renderer.SetBackground2(0.18, 0.22, 0.31)
+        elif bg["mode"] == "solid" and bg.get("rgb"):
+            r, g, b = bg["rgb"]
+            self._renderer.GradientBackgroundOff()
+            self._renderer.SetBackground(r / 255.0, g / 255.0, b / 255.0)
+        else:
+            # Transparent preview sits cleanly on subtle light slate
+            self._renderer.GradientBackgroundOff()
+            self._renderer.SetBackground(0.95, 0.96, 0.98)
+
+    def render_qimage(
+        self,
+        cfg: rm.RenderConfig,
+        frame_index: int = 0,
+        max_dim: int = 720,
+        reflect_materials: bool = True,
+        reflect_lights: bool = True,
+        show_lights: bool = False,
+    ) -> tuple[QImage, str, int, int]:
+        t0 = time.perf_counter()
+
+        aspect = float(cfg.width) / float(cfg.height) if cfg.height else 1.0
+        if aspect >= 1.0:
+            ren_w = int(max_dim)
+            ren_h = max(120, int(round(max_dim / aspect)))
+        else:
+            ren_h = int(max_dim)
+            ren_w = max(120, int(round(max_dim * aspect)))
+
+        if (ren_w, ren_h) != self._active_size:
+            self._rw.SetSize(ren_w, ren_h)
+            self._active_size = (ren_w, ren_h)
+
+        traj_key, total_frames = self._ensure_trajectory(cfg)
+        clamped_idx = max(0, min(int(frame_index), total_frames - 1))
+        frame_key, frame = self._ensure_frame(cfg, clamped_idx)
+        bbox_radius = max(self._global_bbox_r, float(frame["bbox_radius"]))
+
+        self._ensure_actors(cfg, traj_key, frame_key, frame, bbox_radius, reflect_materials=reflect_materials)
+
+        rx, ry, rz = cfg.effective_rotation()
+        self._apply_transform(rx, ry, rz)
+
+        cam_right, cam_up, cam_front = self._apply_camera(
+            bbox_radius,
+            cfg.view_dir,
+            cfg.projection,
+            ren_w,
+            ren_h,
+            zoom=float(cfg.zoom),
+        )
+        lighting = rm._build_lighting_payload(cfg)
+        self._apply_lighting(
+            bbox_radius,
+            cam_right,
+            cam_up,
+            cam_front,
+            lighting,
+            reflect_materials=reflect_materials,
+            reflect_lights=reflect_lights,
+            show_lights=show_lights,
+        )
+        bg = rm._parse_bg_color(cfg.bg_color)
+        self._apply_background(bg)
+
+        self._rw.Render()
+        self._w2i.Modified()
+        self._w2i.Update()
+
+        vtk_img = self._w2i.GetOutput()
+        w, h, _ = vtk_img.GetDimensions()
+        arr = vtk_to_numpy(vtk_img.GetPointData().GetScalars()).reshape(h, w, 3)
+        # OpenGL framebuffer is bottom-up; flip vertically for top-down QImage
+        flipped = np.ascontiguousarray(arr[::-1, :, :])
+        qimg = QImage(flipped.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        base_info = f"{len(frame['atoms'])} atoms · {len(frame['bonds'])} bonds · {elapsed_ms:.0f} ms"
+        info = f"Frame {clamped_idx + 1}/{total_frames} · {base_info}" if total_frames > 1 else base_info
+        return qimg, info, total_frames, clamped_idx

@@ -1,0 +1,30 @@
+input_file: MOF-5.cif
+output: ''
+svg_out: ''
+svg_only: false
+blend_out: null
+frame: 0
+repeat: null
+bond_scale: 1.2
+boundary: complete
+color_scheme: studio
+material: shiny
+atom_color: {}
+bg_color: white
+rotate:
+- 0.0
+- 0.0
+- 0.0
+rx: 0.0
+ry: 0.0
+rz: 0.0
+view_dir:
+- 1.0
+- -1.35
+- 0.58
+unit_cell: true
+width: 1440
+height: 1440
+samples: 64
+blender: null
+export_only: ''

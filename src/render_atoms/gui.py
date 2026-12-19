@@ -1,0 +1,1206 @@
+#!/usr/bin/env python3
+"""Qt 6 / QML desktop GUI for render_atoms.py.
+
+Usage:
+  render-atoms-gui [structure_file]
+  render-atoms --gui [options]
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+
+try:
+    from PySide6.QtCore import Property, QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, Slot
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtQuickControls2 import QQuickStyle
+except ImportError as exc:  # pragma: no cover
+    raise SystemExit(
+        "The render-atoms GUI needs the optional 'gui' extra (PySide6 + VTK).\n"
+        "  In the project:   uv sync --extra gui\n"
+        "  As a tool:        uv tool install 'render-atoms[gui]'"
+    ) from exc
+
+from . import core as rm
+from .vtk_preview import VTK_AVAILABLE, VtkImageProvider, VtkStructureRenderer
+
+PKG_DIR = Path(__file__).resolve().parent
+QML_FILE = PKG_DIR / "gui.qml"
+
+
+def _parse_optional_float(value: str, label: str) -> Optional[float]:
+    s = value.strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError as exc:
+        raise ValueError(f"{label} must be a number (got {value!r}).") from exc
+
+
+def _parse_atom_colors_text(text: str) -> dict[str, str]:
+    s = text.strip()
+    if not s:
+        return {}
+    result: dict[str, str] = {}
+    tokens = [tok.strip() for tok in re.split(r"[,;\n]+", s) if tok.strip()]
+    for tok in tokens:
+        if "=" not in tok:
+            raise ValueError(f"Invalid atom color override {tok!r}; expected EL=COLOR (e.g. Zn=#2563eb).")
+        el, col = tok.split("=", 1)
+        el_clean = el.strip().capitalize()
+        col_clean = col.strip()
+        if not el_clean or not col_clean:
+            raise ValueError(f"Invalid atom color override {tok!r}; expected EL=COLOR.")
+        result[el_clean] = col_clean
+    return result
+
+
+def _fmt_num(val: float) -> str:
+    return f"{float(val):g}"
+
+
+def _parse_optional_vec3(value: str, label: str) -> Optional[tuple[float, float, float]]:
+    s = value.strip()
+    if not s:
+        return None
+    parts = [p for p in re.split(r"[\s,;]+", s) if p]
+    if len(parts) != 3:
+        raise ValueError(f"{label} must have 3 numbers 'x, y, z' (got {value!r}).")
+    try:
+        return (float(parts[0]), float(parts[1]), float(parts[2]))
+    except ValueError as exc:
+        raise ValueError(f"{label} must contain numeric coordinates (got {value!r}).") from exc
+
+
+def _fmt_vec3(val: Optional[tuple[float, float, float]]) -> str:
+    if val is None:
+        return ""
+    return ", ".join(_fmt_num(c) for c in val)
+
+
+def _decompose_xyz_deg(rot_mat: np.ndarray) -> tuple[float, float, float]:
+    """Exact inverse of render_atoms._rotation_matrix_xyz (R = Rz @ Ry @ Rx), returning degrees."""
+    sy = max(-1.0, min(1.0, -float(rot_mat[2, 0])))
+    ry = math.asin(sy)
+    cy = math.cos(ry)
+    if abs(cy) > 1e-6:
+        rx = math.atan2(float(rot_mat[2, 1]), float(rot_mat[2, 2]))
+        rz = math.atan2(float(rot_mat[1, 0]), float(rot_mat[0, 0]))
+    else:
+        rz = 0.0
+        rx = math.atan2(-float(rot_mat[1, 2]), float(rot_mat[1, 1]))
+    return (
+        round(math.degrees(rx), 1),
+        round(math.degrees(ry), 1),
+        round(math.degrees(rz), 1),
+    )
+
+
+def _axis_angle_matrix(axis: np.ndarray, angle_deg: float) -> np.ndarray:
+    a = np.asarray(axis, dtype=float)
+    n = float(np.linalg.norm(a))
+    if n < 1e-12 or abs(angle_deg) < 1e-12:
+        return np.eye(3, dtype=float)
+    ux, uy, uz = a / n
+    th = math.radians(angle_deg)
+    c = math.cos(th)
+    s = math.sin(th)
+    mc = 1.0 - c
+    return np.array(
+        [
+            [c + ux * ux * mc, ux * uy * mc - uz * s, ux * uz * mc + uy * s],
+            [uy * ux * mc + uz * s, c + uy * uy * mc, uy * uz * mc - ux * s],
+            [uz * ux * mc - uy * s, uz * uy * mc + ux * s, c + uz * uz * mc],
+        ],
+        dtype=float,
+    )
+
+
+def _camera_basis(view_dir: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    v = np.asarray(view_dir, dtype=float)
+    n = float(np.linalg.norm(v))
+    cam_front = v / n if n > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=float)
+    if cam_front[2] > 0.999999:
+        return np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]), cam_front
+    if cam_front[2] < -0.999999:
+        return np.array([1.0, 0.0, 0.0]), np.array([0.0, -1.0, 0.0]), cam_front
+    ref_up = np.array([0.0, 1.0, 0.0], dtype=float)
+    if abs(float(np.dot(cam_front, ref_up))) > 0.999:
+        ref_up = np.array([0.0, 0.0, 1.0], dtype=float)
+    cam_right = np.cross(ref_up, cam_front)
+    cam_right /= float(np.linalg.norm(cam_right))
+    cam_up = np.cross(cam_front, cam_right)
+    cam_up /= float(np.linalg.norm(cam_up))
+    return cam_right, cam_up, cam_front
+
+
+class RenderController(QObject):
+    """QObject bridge between gui.qml and render_atoms.core."""
+
+    # Structure & output signals
+    inputFileChanged = Signal()
+    outputFileChanged = Signal()
+    svgOutChanged = Signal()
+    svgOnlyChanged = Signal()
+    saveBlendChanged = Signal()
+    blendOutChanged = Signal()
+    boundaryChanged = Signal()
+    bondScaleChanged = Signal()
+    repeatXChanged = Signal()
+    repeatYChanged = Signal()
+    repeatZChanged = Signal()
+    frameSpecChanged = Signal()
+    fpsChanged = Signal()
+    saveFramesChanged = Signal()
+    unitCellChanged = Signal()
+
+    # Style signals
+    colorSchemeChanged = Signal()
+    materialChanged = Signal()
+    bgColorChanged = Signal()
+    atomColorsChanged = Signal()
+
+    # Camera signals
+    projectionChanged = Signal()
+    zoomChanged = Signal()
+    rxChanged = Signal()
+    ryChanged = Signal()
+    rzChanged = Signal()
+    viewDirXChanged = Signal()
+    viewDirYChanged = Signal()
+    viewDirZChanged = Signal()
+    widthChanged = Signal()
+    heightChanged = Signal()
+    samplesChanged = Signal()
+
+    # Lighting signals
+    lightPresetChanged = Signal()
+    lightEnergyChanged = Signal()
+    lightAzimuthChanged = Signal()
+    lightElevationChanged = Signal()
+    lightSizeChanged = Signal()
+    envStrengthChanged = Signal()
+    exposureChanged = Signal()
+    shadowsChanged = Signal()
+    keyEnergyChanged = Signal()
+    fillEnergyChanged = Signal()
+    rimEnergyChanged = Signal()
+    topEnergyChanged = Signal()
+    keyColorChanged = Signal()
+    fillColorChanged = Signal()
+    rimColorChanged = Signal()
+    topColorChanged = Signal()
+    keyPosChanged = Signal()
+    fillPosChanged = Signal()
+    rimPosChanged = Signal()
+    topPosChanged = Signal()
+
+    # Live VTK preview options
+    reflectMaterialsChanged = Signal()
+    reflectLightsChanged = Signal()
+    showLightsChanged = Signal()
+
+    # Runtime / UI state signals
+    isRenderingChanged = Signal()
+    statusTextChanged = Signal()
+    errorTextChanged = Signal()
+    logTextChanged = Signal()
+    previewSourceChanged = Signal()
+    previewModeChanged = Signal()
+    livePreviewSourceChanged = Signal()
+    liveInfoTextChanged = Signal()
+    frameCountChanged = Signal()
+    currentFrameChanged = Signal()
+    isPlayingChanged = Signal()
+    loopPlaybackChanged = Signal()
+    cliCommandChanged = Signal()
+
+    def __init__(
+        self,
+        initial_config: Optional[rm.RenderConfig] = None,
+        image_provider: Optional[VtkImageProvider] = None,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._defaults = rm.RenderConfig()
+        self._process: Optional[QProcess] = None
+        self._temp_cfg_path: Optional[Path] = None
+        self._pending_preview_path: Optional[Path] = None
+        self._preview_rev = 0
+        self._live_rev = 0
+        self._image_provider = image_provider
+        self._vtk_renderer: Optional[VtkStructureRenderer] = None
+        self._custom_lights: list[rm.LightConfig] = []
+        self._blender_exe: Optional[str] = None
+        self._ffmpeg_exe: Optional[str] = None
+        self._frames_dir: str = ""
+
+        # Runtime state
+        self._is_rendering = False
+        self._status_text = "Ready"
+        self._error_text = ""
+        self._log_text = ""
+        self._preview_source = ""
+        self._preview_mode = "live" if VTK_AVAILABLE else "blender"
+        self._live_preview_source = ""
+        self._live_info_text = ""
+        self._reflect_materials = True
+        self._reflect_lights = True
+        self._show_lights = False
+        self._frame_count = 1
+        self._current_frame = 0
+        self._is_playing = False
+        self._loop_playback = True
+        self._cli_command = ""
+
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(25)
+        self._live_timer.timeout.connect(self._render_live_preview)
+
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(42)
+        self._play_timer.timeout.connect(self._on_playback_tick)
+
+        # Populate from defaults or provided RenderConfig
+        self._apply_config_values(initial_config if initial_config is not None else self._defaults, emit=False)
+        self._refresh_cli_command(emit=False)
+
+    # ---- Constant choice lists ----
+
+    @Property("QStringList", constant=True)
+    def boundaryModes(self) -> list[str]:
+        return ["vesta", "complete", "raw"]
+
+    @Property("QStringList", constant=True)
+    def colorSchemes(self) -> list[str]:
+        return list(rm.COLOR_SCHEMES)
+
+    @Property("QStringList", constant=True)
+    def materialPresets(self) -> list[str]:
+        return list(rm.MATERIAL_PRESETS)
+
+    @Property("QStringList", constant=True)
+    def projectionModes(self) -> list[str]:
+        return ["orthographic", "perspective"]
+
+    @Property("QStringList", constant=True)
+    def lightPresets(self) -> list[str]:
+        return list(rm.LIGHT_PRESETS)
+
+    # ---- Internal helpers ----
+
+    def _set_attr(self, attr: str, value: Any, signal: Signal, update_cli: bool = True, live: bool = True) -> None:
+        if getattr(self, attr) == value:
+            return
+        setattr(self, attr, value)
+        signal.emit()
+        if update_cli:
+            self._refresh_cli_command()
+        if live and self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
+
+    def _schedule_live_preview(self) -> None:
+        if self._image_provider is None or not VTK_AVAILABLE:
+            return
+        self._live_timer.start()
+
+    def _set_playing(self, playing: bool) -> None:
+        if playing and self._frame_count <= 1:
+            playing = False
+        if self._is_playing == playing:
+            return
+        self._is_playing = playing
+        if playing:
+            interval = max(16, int(round(1000.0 / max(1.0, self._fps))))
+            self._play_timer.setInterval(interval)
+            self._play_timer.start()
+        else:
+            self._play_timer.stop()
+        self.isPlayingChanged.emit()
+
+    def _on_playback_tick(self) -> None:
+        if self._frame_count <= 1 or self._preview_mode != "live":
+            self._set_playing(False)
+            return
+        next_idx = self._current_frame + 1
+        if next_idx >= self._frame_count:
+            if self._loop_playback:
+                next_idx = 0
+            else:
+                self._set_playing(False)
+                return
+        self._current_frame = next_idx
+        self.currentFrameChanged.emit()
+        self._render_live_preview()
+
+    def _set_fps(self, value: float) -> None:
+        v = float(value)
+        if self._fps == v:
+            return
+        self._fps = v
+        self.fpsChanged.emit()
+        self._refresh_cli_command()
+        if self._is_playing:
+            self._play_timer.setInterval(max(16, int(round(1000.0 / max(1.0, self._fps)))))
+
+    def _render_live_preview(self) -> None:
+        if not VTK_AVAILABLE or self._image_provider is None:
+            return
+        try:
+            cfg = self.build_config()
+            if self._vtk_renderer is None:
+                self._vtk_renderer = VtkStructureRenderer()
+            qimg, info, total_frames, clamped_idx = self._vtk_renderer.render_qimage(
+                cfg,
+                frame_index=self._current_frame,
+                reflect_materials=self._reflect_materials,
+                reflect_lights=self._reflect_lights,
+                show_lights=self._show_lights,
+            )
+        except Exception as exc:
+            self._live_info_text = f"Preview error: {exc}"
+            self.liveInfoTextChanged.emit()
+            self._set_playing(False)
+            return
+        if total_frames != self._frame_count:
+            self._frame_count = total_frames
+            self.frameCountChanged.emit()
+        if clamped_idx != self._current_frame:
+            self._current_frame = clamped_idx
+            self.currentFrameChanged.emit()
+        if total_frames <= 1 and self._is_playing:
+            self._set_playing(False)
+        self._image_provider.set_image(qimg)
+        self._live_rev += 1
+        self._live_preview_source = f"image://vtk/live?rev={self._live_rev}"
+        self._live_info_text = info
+        self.livePreviewSourceChanged.emit()
+        self.liveInfoTextChanged.emit()
+
+    def _set_preview_mode(self, mode: str) -> None:
+        m = mode.strip().lower()
+        if m == "live" and not VTK_AVAILABLE:
+            return
+        if m not in ("live", "blender") or m == self._preview_mode:
+            return
+        if m != "live":
+            self._set_playing(False)
+        self._preview_mode = m
+        self.previewModeChanged.emit()
+        if m == "live":
+            self._render_live_preview()
+
+    def _set_status(self, text: str) -> None:
+        if self._status_text != text:
+            self._status_text = text
+            self.statusTextChanged.emit()
+
+    def _set_error(self, text: str) -> None:
+        if self._error_text != text:
+            self._error_text = text
+            self.errorTextChanged.emit()
+
+    def _set_rendering(self, value: bool) -> None:
+        if self._is_rendering != value:
+            self._is_rendering = value
+            self.isRenderingChanged.emit()
+
+    def _append_log(self, chunk: str) -> None:
+        if not chunk:
+            return
+        self._log_text += chunk
+        # Cap in-memory log buffer at ~120 KB so long trajectory logs stay snappy
+        if len(self._log_text) > 120_000:
+            self._log_text = self._log_text[-100_000:]
+        self.logTextChanged.emit()
+
+    def _apply_config_values(self, cfg: rm.RenderConfig, emit: bool = True) -> None:
+        rep = cfg.repeat if cfg.repeat is not None else (1, 1, 1)
+        rot = cfg.effective_rotation()
+        self._input_file = str(cfg.input_file)
+        self._output_file = str(cfg.output)
+        self._svg_out = str(cfg.svg_out)
+        self._svg_only = bool(cfg.svg_only)
+        self._save_blend = cfg.blend_out is None or bool(cfg.blend_out)
+        self._blend_out = "" if cfg.blend_out is None else str(cfg.blend_out)
+        self._boundary = str(cfg.boundary)
+        self._bond_scale = float(cfg.bond_scale)
+        self._repeat_x = int(rep[0])
+        self._repeat_y = int(rep[1])
+        self._repeat_z = int(rep[2])
+        self._frame_spec = "" if cfg.frame is None else str(cfg.frame)
+        self._fps = float(cfg.fps)
+        self._save_frames = bool(cfg.save_frames)
+        self._frames_dir = str(cfg.frames_dir)
+        self._unit_cell = bool(cfg.unit_cell)
+
+        self._color_scheme = str(cfg.color_scheme)
+        self._material = str(cfg.material)
+        self._bg_color = str(cfg.bg_color)
+        self._atom_colors = ", ".join(f"{el}={col}" for el, col in cfg.atom_color.items())
+
+        self._projection = str(cfg.projection)
+        self._zoom = float(cfg.zoom)
+        self._rx = float(rot[0])
+        self._ry = float(rot[1])
+        self._rz = float(rot[2])
+        self._view_dir_x = float(cfg.view_dir[0])
+        self._view_dir_y = float(cfg.view_dir[1])
+        self._view_dir_z = float(cfg.view_dir[2])
+        self._width = int(cfg.width)
+        self._height = int(cfg.height)
+        self._samples = int(cfg.samples)
+
+        self._light_preset = str(cfg.light_preset)
+        self._light_energy = float(cfg.light_energy)
+        self._light_azimuth = float(cfg.light_azimuth)
+        self._light_elevation = float(cfg.light_elevation)
+        self._light_size = float(cfg.light_size)
+        self._env_strength = "" if cfg.env_strength is None else _fmt_num(cfg.env_strength)
+        self._exposure = float(cfg.exposure)
+        self._shadows = bool(cfg.shadows)
+        self._key_energy = "" if cfg.key_energy is None else _fmt_num(cfg.key_energy)
+        self._fill_energy = "" if cfg.fill_energy is None else _fmt_num(cfg.fill_energy)
+        self._rim_energy = "" if cfg.rim_energy is None else _fmt_num(cfg.rim_energy)
+        self._top_energy = "" if cfg.top_energy is None else _fmt_num(cfg.top_energy)
+        self._key_color = "" if cfg.key_color is None else str(cfg.key_color)
+        self._fill_color = "" if cfg.fill_color is None else str(cfg.fill_color)
+        self._rim_color = "" if cfg.rim_color is None else str(cfg.rim_color)
+        self._top_color = "" if cfg.top_color is None else str(cfg.top_color)
+        self._key_pos = _fmt_vec3(cfg.key_pos)
+        self._fill_pos = _fmt_vec3(cfg.fill_pos)
+        self._rim_pos = _fmt_vec3(cfg.rim_pos)
+        self._top_pos = _fmt_vec3(cfg.top_pos)
+        self._custom_lights = list(cfg.lights)
+        self._blender_exe = cfg.blender
+        self._ffmpeg_exe = cfg.ffmpeg
+
+        if emit:
+            for sig in (
+                self.inputFileChanged,
+                self.outputFileChanged,
+                self.svgOutChanged,
+                self.svgOnlyChanged,
+                self.saveBlendChanged,
+                self.blendOutChanged,
+                self.boundaryChanged,
+                self.bondScaleChanged,
+                self.repeatXChanged,
+                self.repeatYChanged,
+                self.repeatZChanged,
+                self.frameSpecChanged,
+                self.fpsChanged,
+                self.saveFramesChanged,
+                self.unitCellChanged,
+                self.colorSchemeChanged,
+                self.materialChanged,
+                self.bgColorChanged,
+                self.atomColorsChanged,
+                self.projectionChanged,
+                self.zoomChanged,
+                self.rxChanged,
+                self.ryChanged,
+                self.rzChanged,
+                self.viewDirXChanged,
+                self.viewDirYChanged,
+                self.viewDirZChanged,
+                self.widthChanged,
+                self.heightChanged,
+                self.samplesChanged,
+                self.lightPresetChanged,
+                self.lightEnergyChanged,
+                self.lightAzimuthChanged,
+                self.lightElevationChanged,
+                self.lightSizeChanged,
+                self.envStrengthChanged,
+                self.exposureChanged,
+                self.shadowsChanged,
+                self.keyEnergyChanged,
+                self.fillEnergyChanged,
+                self.rimEnergyChanged,
+                self.topEnergyChanged,
+                self.keyColorChanged,
+                self.fillColorChanged,
+                self.rimColorChanged,
+                self.topColorChanged,
+                self.keyPosChanged,
+                self.fillPosChanged,
+                self.rimPosChanged,
+                self.topPosChanged,
+            ):
+                sig.emit()
+            self._refresh_cli_command(emit=True)
+
+    def build_config(self) -> rm.RenderConfig:
+        """Build and validate a RenderConfig from the current UI state."""
+        repeat = None
+        if (self._repeat_x, self._repeat_y, self._repeat_z) != (1, 1, 1):
+            repeat = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
+
+        if not self._save_blend:
+            blend_out: Optional[str] = ""
+        else:
+            b = self._blend_out.strip()
+            blend_out = b if b else None
+
+        atom_color_dict = _parse_atom_colors_text(self._atom_colors)
+
+        def _opt_str(val: str) -> Optional[str]:
+            s = val.strip()
+            return s if s else None
+
+        payload: dict[str, Any] = {
+            "input_file": self._input_file.strip(),
+            "output": self._output_file.strip(),
+            "svg_out": self._svg_out.strip(),
+            "svg_only": bool(self._svg_only),
+            "blend_out": blend_out,
+            "frame": _opt_str(self._frame_spec),
+            "fps": float(self._fps),
+            "save_frames": bool(self._save_frames),
+            "frames_dir": self._frames_dir.strip(),
+            "repeat": repeat,
+            "bond_scale": float(self._bond_scale),
+            "boundary": self._boundary,
+            "color_scheme": self._color_scheme,
+            "material": self._material,
+            "atom_color": atom_color_dict,
+            "bg_color": self._bg_color.strip(),
+            "rotate": (0.0, 0.0, 0.0),
+            "rx": float(self._rx),
+            "ry": float(self._ry),
+            "rz": float(self._rz),
+            "view_dir": (float(self._view_dir_x), float(self._view_dir_y), float(self._view_dir_z)),
+            "projection": self._projection,
+            "zoom": float(self._zoom),
+            "light_preset": self._light_preset,
+            "light_energy": float(self._light_energy),
+            "light_azimuth": float(self._light_azimuth),
+            "light_elevation": float(self._light_elevation),
+            "light_size": float(self._light_size),
+            "key_energy": _parse_optional_float(self._key_energy, "Key energy"),
+            "fill_energy": _parse_optional_float(self._fill_energy, "Fill energy"),
+            "rim_energy": _parse_optional_float(self._rim_energy, "Rim energy"),
+            "top_energy": _parse_optional_float(self._top_energy, "Top energy"),
+            "key_color": _opt_str(self._key_color),
+            "fill_color": _opt_str(self._fill_color),
+            "rim_color": _opt_str(self._rim_color),
+            "top_color": _opt_str(self._top_color),
+            "key_pos": _parse_optional_vec3(self._key_pos, "Key position"),
+            "fill_pos": _parse_optional_vec3(self._fill_pos, "Fill position"),
+            "rim_pos": _parse_optional_vec3(self._rim_pos, "Rim position"),
+            "top_pos": _parse_optional_vec3(self._top_pos, "Top position"),
+            "env_strength": _parse_optional_float(self._env_strength, "Env strength"),
+            "exposure": float(self._exposure),
+            "shadows": bool(self._shadows),
+            "lights": [lt.model_dump() for lt in self._custom_lights],
+            "unit_cell": bool(self._unit_cell),
+            "width": int(self._width),
+            "height": int(self._height),
+            "samples": int(self._samples),
+            "blender": self._blender_exe,
+            "ffmpeg": self._ffmpeg_exe,
+        }
+        return rm.RenderConfig.model_validate(payload)
+
+    def _build_cli_string(self) -> str:
+        parts = ["render_atoms.py"]
+        inp = self._input_file.strip()
+        if inp:
+            parts.append(inp)
+        if self._output_file.strip():
+            parts.extend(["-o", self._output_file.strip()])
+        if self._svg_out.strip():
+            parts.extend(["--svg-out", self._svg_out.strip()])
+        if self._svg_only:
+            parts.append("--svg-only")
+        if not self._save_blend:
+            parts.extend(["--blend-out", ""])
+        elif self._blend_out.strip():
+            parts.extend(["--blend-out", self._blend_out.strip()])
+        if self._frame_spec.strip():
+            parts.extend(["--frame", self._frame_spec.strip()])
+        if abs(self._fps - 24.0) > 1e-6:
+            parts.extend(["--fps", _fmt_num(self._fps)])
+        if self._save_frames:
+            parts.append("--save-frames")
+        if (self._repeat_x, self._repeat_y, self._repeat_z) != (1, 1, 1):
+            parts.extend(["--repeat", str(self._repeat_x), str(self._repeat_y), str(self._repeat_z)])
+        if abs(self._bond_scale - 1.20) > 1e-6:
+            parts.extend(["--bond-scale", _fmt_num(self._bond_scale)])
+        if self._boundary != "vesta":
+            parts.extend(["--boundary", self._boundary])
+        if self._color_scheme != "studio":
+            parts.extend(["--color-scheme", self._color_scheme])
+        if self._material != "shiny":
+            parts.extend(["--material", self._material])
+        if self._bg_color.strip() and self._bg_color.strip().lower() != "white":
+            parts.extend(["--bg-color", self._bg_color.strip()])
+        if self._atom_colors.strip():
+            try:
+                for el, col in _parse_atom_colors_text(self._atom_colors).items():
+                    parts.extend(["--atom-color", f"{el}={col}"])
+            except ValueError:
+                pass
+        if self._projection != "orthographic":
+            parts.extend(["--projection", self._projection])
+        if abs(self._zoom - 1.0) > 1e-4:
+            parts.extend(["--zoom", _fmt_num(round(self._zoom, 2))])
+        if abs(self._rx) > 1e-6:
+            parts.extend(["--rx", _fmt_num(self._rx)])
+        if abs(self._ry) > 1e-6:
+            parts.extend(["--ry", _fmt_num(self._ry)])
+        if abs(self._rz) > 1e-6:
+            parts.extend(["--rz", _fmt_num(self._rz)])
+        if (
+            abs(self._view_dir_x) > 1e-6
+            or abs(self._view_dir_y) > 1e-6
+            or abs(self._view_dir_z - 1.0) > 1e-6
+        ):
+            parts.extend(
+                [
+                    "--view-dir",
+                    _fmt_num(self._view_dir_x),
+                    _fmt_num(self._view_dir_y),
+                    _fmt_num(self._view_dir_z),
+                ]
+            )
+        if not self._unit_cell:
+            parts.append("--no-unit-cell")
+        if self._light_preset != "studio":
+            parts.extend(["--light-preset", self._light_preset])
+        if abs(self._light_energy - 1.0) > 1e-6:
+            parts.extend(["--light-energy", _fmt_num(self._light_energy)])
+        if abs(self._light_azimuth) > 1e-6:
+            parts.extend(["--light-azimuth", _fmt_num(self._light_azimuth)])
+        if abs(self._light_elevation) > 1e-6:
+            parts.extend(["--light-elevation", _fmt_num(self._light_elevation)])
+        if abs(self._light_size - 1.0) > 1e-6:
+            parts.extend(["--light-size", _fmt_num(self._light_size)])
+        if self._env_strength.strip():
+            parts.extend(["--env-strength", self._env_strength.strip()])
+        if abs(self._exposure - (-0.25)) > 1e-6:
+            parts.extend(["--exposure", _fmt_num(self._exposure)])
+        if not self._shadows:
+            parts.append("--no-shadows")
+        for flag, val in (
+            ("--key-energy", self._key_energy),
+            ("--fill-energy", self._fill_energy),
+            ("--rim-energy", self._rim_energy),
+            ("--top-energy", self._top_energy),
+            ("--key-color", self._key_color),
+            ("--fill-color", self._fill_color),
+            ("--rim-color", self._rim_color),
+            ("--top-color", self._top_color),
+        ):
+            if val.strip():
+                parts.extend([flag, val.strip()])
+        for flag, val, label in (
+            ("--key-pos", self._key_pos, "Key position"),
+            ("--fill-pos", self._fill_pos, "Fill position"),
+            ("--rim-pos", self._rim_pos, "Rim position"),
+            ("--top-pos", self._top_pos, "Top position"),
+        ):
+            if val.strip():
+                try:
+                    vx, vy, vz = _parse_optional_vec3(val, label) or (0.0, 0.0, 0.0)
+                    parts.extend([flag, _fmt_num(vx), _fmt_num(vy), _fmt_num(vz)])
+                except ValueError:
+                    pass
+        if self._width != 1440:
+            parts.extend(["--width", str(self._width)])
+        if self._height != 1440:
+            parts.extend(["--height", str(self._height)])
+        if self._samples != 64:
+            parts.extend(["--samples", str(self._samples)])
+        return " ".join(shlex.quote(p) for p in parts)
+
+    def _refresh_cli_command(self, emit: bool = True) -> None:
+        cmd = self._build_cli_string()
+        if cmd != self._cli_command:
+            self._cli_command = cmd
+            if emit:
+                self.cliCommandChanged.emit()
+
+    def _resolve_preview_target(self, cfg: rm.RenderConfig) -> Optional[Path]:
+        stem = Path(cfg.input_file).resolve().stem
+        raw_out = cfg.output.strip()
+        if cfg.svg_only:
+            if cfg.svg_out.strip():
+                return Path(cfg.svg_out.strip()).resolve()
+            if raw_out.lower().endswith(".svg"):
+                return Path(raw_out).resolve()
+            return None
+        if raw_out:
+            p = Path(raw_out).resolve()
+            if p.suffix.lower() in rm.VIDEO_EXTENSIONS:
+                return None
+            if p.suffix.lower() == ".svg":
+                return p
+            return p
+        return Path(f"{stem}_render.png").resolve()
+
+    def _cleanup_temp_cfg(self) -> None:
+        if self._temp_cfg_path is not None:
+            try:
+                self._temp_cfg_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._temp_cfg_path = None
+
+    # ---- Slots ----
+
+    @Slot(str, result=str)
+    def urlToPath(self, url_str: str) -> str:
+        s = url_str.strip()
+        if not s:
+            return ""
+        url = QUrl(s)
+        if url.isLocalFile():
+            return url.toLocalFile()
+        return s
+
+    @Slot(float, float, float)
+    def applyRotationPreset(self, rx: float, ry: float, rz: float) -> None:
+        self._rx = float(rx)
+        self._ry = float(ry)
+        self._rz = float(rz)
+        self._view_dir_x = 0.0
+        self._view_dir_y = 0.0
+        self._view_dir_z = 1.0
+        self.rxChanged.emit()
+        self.ryChanged.emit()
+        self.rzChanged.emit()
+        self.viewDirXChanged.emit()
+        self.viewDirYChanged.emit()
+        self.viewDirZChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
+
+    @Slot(float, float, bool)
+    def dragRotate(self, dx: float, dy: float, roll_mode: bool = False) -> None:
+        cam_right, cam_up, cam_front = _camera_basis(
+            (self._view_dir_x, self._view_dir_y, self._view_dir_z)
+        )
+        r_cur = rm._rotation_matrix_xyz(self._rx, self._ry, self._rz)
+        if roll_mode:
+            r_delta = _axis_angle_matrix(cam_front, float(dx) * 0.45)
+        else:
+            r_yaw = _axis_angle_matrix(cam_up, float(dx) * 0.45)
+            r_pitch = _axis_angle_matrix(cam_right, float(dy) * 0.45)
+            r_delta = r_pitch @ r_yaw
+        rx, ry, rz = _decompose_xyz_deg(r_delta @ r_cur)
+        self._rx = rx
+        self._ry = ry
+        self._rz = rz
+        self.rxChanged.emit()
+        self.ryChanged.emit()
+        self.rzChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._render_live_preview()
+
+    @Slot(float)
+    def zoomBy(self, factor: float) -> None:
+        new_zoom = max(0.25, min(10.0, self._zoom * float(factor)))
+        new_zoom = round(new_zoom, 2)
+        if abs(new_zoom - self._zoom) < 1e-6:
+            return
+        self._zoom = new_zoom
+        self.zoomChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._render_live_preview()
+
+    @Slot()
+    def resetZoom(self) -> None:
+        if abs(self._zoom - 1.0) < 1e-6:
+            return
+        self._zoom = 1.0
+        self.zoomChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._render_live_preview()
+
+    @Slot(float, float)
+    def dragLights(self, dx: float, dy: float) -> None:
+        az = self._light_azimuth + float(dx) * 0.5
+        while az > 180.0:
+            az -= 360.0
+        while az < -180.0:
+            az += 360.0
+        el = max(-90.0, min(90.0, self._light_elevation - float(dy) * 0.5))
+        self._light_azimuth = round(az, 1)
+        self._light_elevation = round(el, 1)
+        self.lightAzimuthChanged.emit()
+        self.lightElevationChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._render_live_preview()
+
+    @Slot()
+    def refreshLivePreview(self) -> None:
+        if VTK_AVAILABLE and self._image_provider is not None:
+            self._render_live_preview()
+
+    @Slot()
+    def togglePlay(self) -> None:
+        if self._frame_count <= 1 or self._preview_mode != "live":
+            return
+        self._set_playing(not self._is_playing)
+
+    @Slot()
+    def pausePlayback(self) -> None:
+        self._set_playing(False)
+
+    @Slot(int)
+    def seekFrame(self, index: int) -> None:
+        if self._frame_count <= 0:
+            return
+        clamped = max(0, min(int(index), self._frame_count - 1))
+        if clamped != self._current_frame:
+            self._current_frame = clamped
+            self.currentFrameChanged.emit()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._render_live_preview()
+
+    @Slot(int)
+    def stepFrame(self, delta: int) -> None:
+        if self._frame_count <= 1:
+            return
+        self._set_playing(False)
+        target = self._current_frame + int(delta)
+        if self._loop_playback:
+            target %= self._frame_count
+        else:
+            target = max(0, min(target, self._frame_count - 1))
+        self.seekFrame(target)
+
+    @Slot()
+    def firstFrame(self) -> None:
+        self._set_playing(False)
+        self.seekFrame(0)
+
+    @Slot()
+    def lastFrame(self) -> None:
+        self._set_playing(False)
+        self.seekFrame(max(0, self._frame_count - 1))
+
+    @Slot(int, int)
+    def applyResolutionPreset(self, width: int, height: int) -> None:
+        self._width = int(width)
+        self._height = int(height)
+        self.widthChanged.emit()
+        self.heightChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
+
+    @Slot(str)
+    def loadConfig(self, path_or_url: str) -> None:
+        path_str = self.urlToPath(path_or_url)
+        if not path_str:
+            return
+        try:
+            raw = rm.load_config_file(Path(path_str))
+            cfg = rm.RenderConfig.model_validate(raw)
+        except Exception as exc:
+            self._set_error(f"Failed to load config: {exc}")
+            self._set_status("Config load failed")
+            return
+        self._apply_config_values(cfg, emit=True)
+        self._set_error("")
+        extra = f" ({len(cfg.lights)} custom lights)" if cfg.lights else ""
+        self._set_status(f"Loaded {Path(path_str).name}{extra}")
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
+
+    @Slot(str)
+    def saveConfig(self, path_or_url: str) -> None:
+        path_str = self.urlToPath(path_or_url)
+        if not path_str:
+            return
+        try:
+            cfg = self.build_config()
+            rm.save_config_file(cfg, path_str)
+        except Exception as exc:
+            self._set_error(f"Failed to save config: {exc}")
+            self._set_status("Config save failed")
+            return
+        self._set_error("")
+        self._set_status(f"Saved {Path(path_str).name}")
+
+    @Slot()
+    def copyCliCommand(self) -> None:
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._cli_command)
+            self._set_status("Copied CLI command to clipboard")
+
+    @Slot()
+    def clearLog(self) -> None:
+        self._log_text = ""
+        self.logTextChanged.emit()
+
+    @Slot()
+    def resetDefaults(self) -> None:
+        keep_input = self._input_file
+        self._apply_config_values(self._defaults, emit=True)
+        self._set_attr("_input_file", keep_input, self.inputFileChanged)
+        self._set_error("")
+        self._set_status("Reset options to defaults")
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
+
+    @Slot()
+    def startRender(self) -> None:
+        if self._is_rendering:
+            return
+        self._set_playing(False)
+        try:
+            cfg = self.build_config()
+        except Exception as exc:
+            self._set_error(str(exc))
+            self._set_status("Invalid options")
+            return
+
+        input_path = Path(cfg.input_file).expanduser()
+        if not input_path.is_file():
+            self._set_error(f"Input structure file not found: {input_path}")
+            self._set_status("Missing input file")
+            return
+
+        self._set_error("")
+        self._log_text = ""
+        self.logTextChanged.emit()
+
+        fd, tmp_name = tempfile.mkstemp(prefix="render_atoms_gui_", suffix=".yaml")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            rm.save_config_file(cfg, str(tmp_path))
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            self._set_error(f"Failed to write temporary config: {exc}")
+            self._set_status("Render failed")
+            return
+
+        self._temp_cfg_path = tmp_path
+        self._pending_preview_path = self._resolve_preview_target(cfg)
+
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        proc.setProcessEnvironment(env)
+        proc.setWorkingDirectory(str(Path.cwd()))
+        proc.readyReadStandardOutput.connect(self._on_process_output)
+        proc.finished.connect(self._on_process_finished)
+        proc.errorOccurred.connect(self._on_process_error)
+
+        self._process = proc
+        self._set_rendering(True)
+        self._set_status(f"Rendering {input_path.name}...")
+        self._append_log(f"$ {self._cli_command}\n")
+        proc.start(sys.executable, ["-m", "render_atoms", "--config", str(tmp_path)])
+
+    @Slot()
+    def cancelRender(self) -> None:
+        proc = self._process
+        if proc is None:
+            return
+        self._set_status("Cancelling render...")
+        proc.terminate()
+        if not proc.waitForFinished(1500):
+            proc.kill()
+            proc.waitForFinished(1000)
+
+    def _on_process_output(self) -> None:
+        proc = self._process
+        if proc is None:
+            return
+        raw = bytes(proc.readAllStandardOutput())
+        if raw:
+            self._append_log(raw.decode("utf-8", errors="replace"))
+
+    def _on_process_error(self, error) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            self._cleanup_temp_cfg()
+            self._process = None
+            self._set_rendering(False)
+            self._set_error("Failed to launch render_atoms.py subprocess.")
+            self._set_status("Render failed")
+
+    def _on_process_finished(self, exit_code: int, exit_status) -> None:
+        self._on_process_output()
+        self._cleanup_temp_cfg()
+        preview_target = self._pending_preview_path
+        self._pending_preview_path = None
+        self._process = None
+        self._set_rendering(False)
+
+        crashed = exit_status == QProcess.ExitStatus.CrashExit
+        if exit_code == 0 and not crashed:
+            if preview_target is not None and preview_target.is_file():
+                self._preview_rev += 1
+                url = QUrl.fromLocalFile(str(preview_target))
+                url.setQuery(f"rev={self._preview_rev}")
+                self._preview_source = url.toString()
+                self.previewSourceChanged.emit()
+                self._set_preview_mode("blender")
+            self._set_error("")
+            self._set_status("Done")
+        elif crashed:
+            self._set_status("Cancelled")
+        else:
+            self._set_error(f"Render exited with code {exit_code}. See log for details.")
+            self._set_status("Render failed")
+
+    # ---- Qt Properties ----
+
+    inputFile = Property(str, lambda self: self._input_file, lambda self, v: self._set_attr("_input_file", v, self.inputFileChanged), notify=inputFileChanged)
+    outputFile = Property(str, lambda self: self._output_file, lambda self, v: self._set_attr("_output_file", v, self.outputFileChanged, live=False), notify=outputFileChanged)
+    svgOut = Property(str, lambda self: self._svg_out, lambda self, v: self._set_attr("_svg_out", v, self.svgOutChanged, live=False), notify=svgOutChanged)
+    svgOnly = Property(bool, lambda self: self._svg_only, lambda self, v: self._set_attr("_svg_only", bool(v), self.svgOnlyChanged, live=False), notify=svgOnlyChanged)
+    saveBlend = Property(bool, lambda self: self._save_blend, lambda self, v: self._set_attr("_save_blend", bool(v), self.saveBlendChanged, live=False), notify=saveBlendChanged)
+    blendOut = Property(str, lambda self: self._blend_out, lambda self, v: self._set_attr("_blend_out", v, self.blendOutChanged, live=False), notify=blendOutChanged)
+    boundary = Property(str, lambda self: self._boundary, lambda self, v: self._set_attr("_boundary", v, self.boundaryChanged), notify=boundaryChanged)
+    bondScale = Property(float, lambda self: self._bond_scale, lambda self, v: self._set_attr("_bond_scale", float(v), self.bondScaleChanged), notify=bondScaleChanged)
+    repeatX = Property(int, lambda self: self._repeat_x, lambda self, v: self._set_attr("_repeat_x", int(v), self.repeatXChanged), notify=repeatXChanged)
+    repeatY = Property(int, lambda self: self._repeat_y, lambda self, v: self._set_attr("_repeat_y", int(v), self.repeatYChanged), notify=repeatYChanged)
+    repeatZ = Property(int, lambda self: self._repeat_z, lambda self, v: self._set_attr("_repeat_z", int(v), self.repeatZChanged), notify=repeatZChanged)
+    frameSpec = Property(str, lambda self: self._frame_spec, lambda self, v: self._set_attr("_frame_spec", v, self.frameSpecChanged), notify=frameSpecChanged)
+    fps = Property(float, lambda self: self._fps, lambda self, v: self._set_fps(v), notify=fpsChanged)
+    saveFrames = Property(bool, lambda self: self._save_frames, lambda self, v: self._set_attr("_save_frames", bool(v), self.saveFramesChanged, live=False), notify=saveFramesChanged)
+    unitCell = Property(bool, lambda self: self._unit_cell, lambda self, v: self._set_attr("_unit_cell", bool(v), self.unitCellChanged), notify=unitCellChanged)
+
+    def _set_instant_attr(self, attr: str, value: Any, signal: Signal) -> None:
+        if getattr(self, attr) == value:
+            return
+        setattr(self, attr, value)
+        signal.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._render_live_preview()
+
+    colorScheme = Property(str, lambda self: self._color_scheme, lambda self, v: self._set_instant_attr("_color_scheme", v, self.colorSchemeChanged), notify=colorSchemeChanged)
+    material = Property(str, lambda self: self._material, lambda self, v: self._set_instant_attr("_material", v, self.materialChanged), notify=materialChanged)
+    bgColor = Property(str, lambda self: self._bg_color, lambda self, v: self._set_attr("_bg_color", v, self.bgColorChanged), notify=bgColorChanged)
+    atomColors = Property(str, lambda self: self._atom_colors, lambda self, v: self._set_attr("_atom_colors", v, self.atomColorsChanged), notify=atomColorsChanged)
+
+    projection = Property(str, lambda self: self._projection, lambda self, v: self._set_attr("_projection", v, self.projectionChanged), notify=projectionChanged)
+    zoom = Property(float, lambda self: self._zoom, lambda self, v: self._set_attr("_zoom", max(0.25, min(10.0, float(v))), self.zoomChanged), notify=zoomChanged)
+    rx = Property(float, lambda self: self._rx, lambda self, v: self._set_attr("_rx", float(v), self.rxChanged), notify=rxChanged)
+    ry = Property(float, lambda self: self._ry, lambda self, v: self._set_attr("_ry", float(v), self.ryChanged), notify=ryChanged)
+    rz = Property(float, lambda self: self._rz, lambda self, v: self._set_attr("_rz", float(v), self.rzChanged), notify=rzChanged)
+    viewDirX = Property(float, lambda self: self._view_dir_x, lambda self, v: self._set_attr("_view_dir_x", float(v), self.viewDirXChanged), notify=viewDirXChanged)
+    viewDirY = Property(float, lambda self: self._view_dir_y, lambda self, v: self._set_attr("_view_dir_y", float(v), self.viewDirYChanged), notify=viewDirYChanged)
+    viewDirZ = Property(float, lambda self: self._view_dir_z, lambda self, v: self._set_attr("_view_dir_z", float(v), self.viewDirZChanged), notify=viewDirZChanged)
+    width = Property(int, lambda self: self._width, lambda self, v: self._set_attr("_width", int(v), self.widthChanged), notify=widthChanged)
+    height = Property(int, lambda self: self._height, lambda self, v: self._set_attr("_height", int(v), self.heightChanged), notify=heightChanged)
+    samples = Property(int, lambda self: self._samples, lambda self, v: self._set_attr("_samples", int(v), self.samplesChanged, live=False), notify=samplesChanged)
+
+    lightPreset = Property(str, lambda self: self._light_preset, lambda self, v: self._set_attr("_light_preset", v, self.lightPresetChanged), notify=lightPresetChanged)
+    lightEnergy = Property(float, lambda self: self._light_energy, lambda self, v: self._set_attr("_light_energy", float(v), self.lightEnergyChanged), notify=lightEnergyChanged)
+    lightAzimuth = Property(float, lambda self: self._light_azimuth, lambda self, v: self._set_attr("_light_azimuth", float(v), self.lightAzimuthChanged), notify=lightAzimuthChanged)
+    lightElevation = Property(float, lambda self: self._light_elevation, lambda self, v: self._set_attr("_light_elevation", float(v), self.lightElevationChanged), notify=lightElevationChanged)
+    lightSize = Property(float, lambda self: self._light_size, lambda self, v: self._set_attr("_light_size", float(v), self.lightSizeChanged), notify=lightSizeChanged)
+    envStrength = Property(str, lambda self: self._env_strength, lambda self, v: self._set_attr("_env_strength", v, self.envStrengthChanged), notify=envStrengthChanged)
+    exposure = Property(float, lambda self: self._exposure, lambda self, v: self._set_attr("_exposure", float(v), self.exposureChanged), notify=exposureChanged)
+    shadows = Property(bool, lambda self: self._shadows, lambda self, v: self._set_attr("_shadows", bool(v), self.shadowsChanged), notify=shadowsChanged)
+    keyEnergy = Property(str, lambda self: self._key_energy, lambda self, v: self._set_attr("_key_energy", v, self.keyEnergyChanged), notify=keyEnergyChanged)
+    fillEnergy = Property(str, lambda self: self._fill_energy, lambda self, v: self._set_attr("_fill_energy", v, self.fillEnergyChanged), notify=fillEnergyChanged)
+    rimEnergy = Property(str, lambda self: self._rim_energy, lambda self, v: self._set_attr("_rim_energy", v, self.rimEnergyChanged), notify=rimEnergyChanged)
+    topEnergy = Property(str, lambda self: self._top_energy, lambda self, v: self._set_attr("_top_energy", v, self.topEnergyChanged), notify=topEnergyChanged)
+    keyColor = Property(str, lambda self: self._key_color, lambda self, v: self._set_attr("_key_color", v, self.keyColorChanged), notify=keyColorChanged)
+    fillColor = Property(str, lambda self: self._fill_color, lambda self, v: self._set_attr("_fill_color", v, self.fillColorChanged), notify=fillColorChanged)
+    rimColor = Property(str, lambda self: self._rim_color, lambda self, v: self._set_attr("_rim_color", v, self.rimColorChanged), notify=rimColorChanged)
+    topColor = Property(str, lambda self: self._top_color, lambda self, v: self._set_attr("_top_color", v, self.topColorChanged), notify=topColorChanged)
+    keyPos = Property(str, lambda self: self._key_pos, lambda self, v: self._set_attr("_key_pos", v, self.keyPosChanged), notify=keyPosChanged)
+    fillPos = Property(str, lambda self: self._fill_pos, lambda self, v: self._set_attr("_fill_pos", v, self.fillPosChanged), notify=fillPosChanged)
+    rimPos = Property(str, lambda self: self._rim_pos, lambda self, v: self._set_attr("_rim_pos", v, self.rimPosChanged), notify=rimPosChanged)
+    topPos = Property(str, lambda self: self._top_pos, lambda self, v: self._set_attr("_top_pos", v, self.topPosChanged), notify=topPosChanged)
+
+    reflectMaterials = Property(bool, lambda self: self._reflect_materials, lambda self, v: self._set_attr("_reflect_materials", bool(v), self.reflectMaterialsChanged, update_cli=False), notify=reflectMaterialsChanged)
+    reflectLights = Property(bool, lambda self: self._reflect_lights, lambda self, v: self._set_attr("_reflect_lights", bool(v), self.reflectLightsChanged, update_cli=False), notify=reflectLightsChanged)
+    showLights = Property(bool, lambda self: self._show_lights, lambda self, v: self._set_attr("_show_lights", bool(v), self.showLightsChanged, update_cli=False), notify=showLightsChanged)
+
+    vtkAvailable = Property(bool, lambda self: VTK_AVAILABLE, constant=True)
+    previewMode = Property(str, lambda self: self._preview_mode, lambda self, v: self._set_preview_mode(v), notify=previewModeChanged)
+    livePreviewSource = Property(str, lambda self: self._live_preview_source, notify=livePreviewSourceChanged)
+    liveInfoText = Property(str, lambda self: self._live_info_text, notify=liveInfoTextChanged)
+    frameCount = Property(int, lambda self: self._frame_count, notify=frameCountChanged)
+    currentFrame = Property(int, lambda self: self._current_frame, notify=currentFrameChanged)
+    isPlaying = Property(bool, lambda self: self._is_playing, notify=isPlayingChanged)
+    loopPlayback = Property(bool, lambda self: self._loop_playback, lambda self, v: self._set_attr("_loop_playback", bool(v), self.loopPlaybackChanged, update_cli=False, live=False), notify=loopPlaybackChanged)
+    isRendering = Property(bool, lambda self: self._is_rendering, notify=isRenderingChanged)
+    statusText = Property(str, lambda self: self._status_text, notify=statusTextChanged)
+    errorText = Property(str, lambda self: self._error_text, notify=errorTextChanged)
+    logText = Property(str, lambda self: self._log_text, notify=logTextChanged)
+    previewSource = Property(str, lambda self: self._preview_source, notify=previewSourceChanged)
+    cliCommand = Property(str, lambda self: self._cli_command, notify=cliCommandChanged)
+
+
+def launch_gui(
+    initial_config: Optional[rm.RenderConfig] = None,
+    input_file: Optional[str] = None,
+    screenshot_out: Optional[str] = None,
+) -> int:
+    """Create and run the Qt 6 / QML GUI."""
+    if initial_config is None:
+        initial_config = rm.RenderConfig(input_file=input_file) if input_file else rm.RenderConfig()
+    elif input_file:
+        initial_config = initial_config.model_copy(update={"input_file": input_file})
+
+    QQuickStyle.setStyle("Fusion")
+    app = QGuiApplication.instance() or QGuiApplication(sys.argv)
+    app.setApplicationName("render_atoms")
+
+    provider = VtkImageProvider() if VTK_AVAILABLE else None
+    ctrl = RenderController(initial_config=initial_config, image_provider=provider)
+    app.aboutToQuit.connect(ctrl.pausePlayback)
+    app.aboutToQuit.connect(ctrl.cancelRender)
+
+    engine = QQmlApplicationEngine()
+    if provider is not None:
+        engine.addImageProvider("vtk", provider)
+    engine.rootContext().setContextProperty("ctrl", ctrl)
+    engine.load(QUrl.fromLocalFile(str(QML_FILE)))
+
+    roots = engine.rootObjects()
+    if not roots:
+        raise RuntimeError(f"Failed to load QML interface from {QML_FILE}")
+
+    if VTK_AVAILABLE:
+        ctrl.refreshLivePreview()
+
+    if screenshot_out:
+        win = roots[0]
+        app.processEvents()
+        app.processEvents()
+        win.grabWindow().save(screenshot_out)
+        return 0
+
+    return app.exec()
+
+
+def main() -> None:
+    input_file = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
+    sys.exit(launch_gui(input_file=input_file))
+
+
+if __name__ == "__main__":
+    main()

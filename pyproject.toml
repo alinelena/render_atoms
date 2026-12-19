@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "render-atoms"
+version = "0.1.0"
+description = "Render CIF / EXTXYZ structures (MOFs, crystals, molecules, trajectories) with Blender, with a Qt/QML + VTK live-preview GUI."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "ase>=3.22",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pillow>=10.0",
+    "typer>=0.12",
+    "pydantic>=2.5",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Qt 6 / QML GUI plus the VTK live preview.
+gui = [
+    "PySide6-Essentials>=6.7",
+    "vtk>=9.3",
+]
+
+[project.scripts]
+render-atoms = "render_atoms.core:main"
+render-atoms-gui = "render_atoms.gui:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/render_atoms"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/render_atoms", "README.md", "pyproject.toml"]
