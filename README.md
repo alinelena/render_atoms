@@ -12,27 +12,38 @@ config files, and trajectory → film (`.mp4`, `.gif`, …).
 
 | Needed for | What |
 |---|---|
-| everything | [uv](https://docs.astral.sh/uv/) and Python ≥ 3.11 (uv can fetch one for you) |
+| everything | [pixi](https://pixi.sh/) or [uv](https://docs.astral.sh/uv/) and Python ≥ 3.11 (either can fetch Python for you) |
 | rendering | [Blender](https://www.blender.org/) on `PATH` (developed and tested with 5.3), or pass `--blender /path/to/blender` |
-| films / GIFs | `ffmpeg` on `PATH` (GIFs fall back to Pillow without it) |
-| GUI | the `gui` extra (PySide6 + VTK, installed from PyPI by uv) |
+| films / GIFs | `ffmpeg` on `PATH` or uncomment `ffmpeg = "*"` in `pixi.toml` (GIFs fall back to Pillow without it) |
+| GUI | the `gui` extra (PySide6 + VTK, via pixi's `gui` environment or uv's `--extra gui`) |
 
 Blender runs its own embedded Python; this package only needs to be importable by the
 Python that *launches* Blender, so no extra Python packages have to be installed in Blender.
 
 ## Install
 
-### Option A – project environment (development / local use)
+### Option A – project environment with pixi
 
 ```bash
-cd blender-molecules
+cd render_atoms
+pixi install            # CLI only (default environment)
+pixi install -e gui     # CLI + GUI (PySide6 + VTK)
+```
+
+This creates `.pixi/` and installs the package in editable mode. Uncomment `ffmpeg = "*"` in
+`pixi.toml` if you want pixi to manage `ffmpeg` as well.
+
+### Option B – project environment with uv
+
+```bash
+cd render_atoms
 uv sync                 # CLI only
 uv sync --extra gui     # CLI + GUI (PySide6 + VTK)
 ```
 
 This creates `.venv/` and installs the package in editable mode.
 
-### Option B – install as a tool (available everywhere on your `PATH`)
+### Option C – install as a uv tool (available everywhere on your `PATH`)
 
 ```bash
 uv tool install .            # CLI only
@@ -40,43 +51,42 @@ uv tool install '.[gui]'     # CLI + GUI
 # later:  uv tool upgrade render-atoms   /   uv tool uninstall render-atoms
 ```
 
-### Option C – run once without installing
+### Option D – run once without installing
 
 ```bash
 uvx --from . render-atoms MOF-5.cif -o mof5.png
 uvx --from '.[gui]' render-atoms-gui MOF-5.cif
 ```
 
-> Using an existing Python (e.g. a conda/micromamba env)? Point uv at it:
-> `uv sync --extra gui --python /opt/micromamba/envs/janus/bin/python`
-
 ## Run
 
-Inside the project use `uv run <command>` (or activate `.venv`); if installed as a tool just
-use the command directly.
+Inside the project use `pixi run <command>` (or activate with `pixi shell`), or
+`uv run <command>` (or activate `.venv`); if installed as a tool just use the command directly.
+`pixi.toml` also provides shorthand tasks `render` (`render-atoms`) and `gui`
+(`render-atoms-gui`).
 
 ```bash
 # Cycles PNG (orthographic, white background, VESTA orientation by default)
-uv run render-atoms MOF-5.cif -o mof5.png
+pixi run render-atoms MOF-5.cif -o mof5.png
 
 # PNG + Line Art SVG
-uv run render-atoms MOF-5.cif -o mof5.png --svg-out mof5.svg
+pixi run render-atoms MOF-5.cif -o mof5.png --svg-out mof5.svg
 
 # Look & feel
-uv run render-atoms UiO66.cif --color-scheme vesta --material metallic --bg-color "#1e293b" -o uio66.png
-uv run render-atoms MOF-5.cif --projection perspective --zoom 1.5 --rotate 20 -35 0 -o mof5_persp.png
-uv run render-atoms MOF-5.cif --light-preset dramatic --light-azimuth 45 --no-shadows -o mof5_dramatic.png
+pixi run render-atoms UiO66.cif --color-scheme vesta --material metallic --bg-color "#1e293b" -o uio66.png
+pixi run render-atoms MOF-5.cif --projection perspective --zoom 1.5 --rotate 20 -35 0 -o mof5_persp.png
+pixi run render-atoms MOF-5.cif --light-preset dramatic --light-azimuth 45 --no-shadows -o mof5_dramatic.png
 
 # Multi-frame trajectory -> film (add --save-frames to keep every frame as an image)
-uv run render-atoms UiO-66-traj.extxyz -o movie.mp4 --fps 24
+pixi run render-atoms UiO-66-traj.extxyz -o movie.mp4 --fps 24
 
 # Reproducible settings: write / reuse a config (YAML, TOML or JSON)
-uv run render-atoms MOF-5.cif --material glossy --save-config my.yaml
-uv run render-atoms --config my.yaml -o out.png
+pixi run render-atoms MOF-5.cif --material glossy --save-config my.yaml
+pixi run render-atoms --config my.yaml -o out.png
 
 # Discover options
-uv run render-atoms --help
-uv run render-atoms --list-presets
+pixi run render-atoms --help
+pixi run render-atoms --list-presets
 ```
 
 `python -m render_atoms ...` is equivalent to `render-atoms ...`.
@@ -84,10 +94,14 @@ uv run render-atoms --list-presets
 ### GUI (needs the `gui` extra)
 
 ```bash
-uv run render-atoms-gui MOF-5.cif
+pixi run -e gui render-atoms-gui MOF-5.cif
+# or using the pixi task shortcut:
+pixi run -e gui gui MOF-5.cif
 # or start it from the CLI with options preloaded:
-uv run render-atoms UiO66.cif --light-preset dramatic --gui
+pixi run -e gui render-atoms UiO66.cif --light-preset dramatic --gui
 ```
+
+With `uv`, the equivalent is `uv run render-atoms-gui MOF-5.cif` (or `uv run render-atoms ... --gui`).
 
 * **Live (VTK)** preview updates as you change options. Drag = rotate (synced to the
   *Camera* rotation sliders), Shift+drag = roll, Alt+drag = rotate the light rig,
@@ -113,6 +127,7 @@ uv run render-atoms UiO66.cif --light-preset dramatic --gui
 ## Layout
 
 ```
+pixi.toml
 pyproject.toml
 src/render_atoms/
     __init__.py
@@ -126,7 +141,7 @@ src/render_atoms/
 
 * **`Blender executable not found`** – install Blender or pass `--blender /path/to/blender`
   (or set it as `blender:` in a config file).
-* **GUI exits with "needs the optional 'gui' extra"** – `uv sync --extra gui`
-  (or `uv tool install '.[gui]'`).
+* **GUI exits with "needs the optional 'gui' extra"** – `pixi install -e gui` and launch with
+  `pixi run -e gui ...` (or with uv: `uv sync --extra gui` / `uv tool install '.[gui]'`).
 * **Headless machines** – run the GUI with `QT_QPA_PLATFORM=offscreen`; the CLI needs no display.
-* **Film output** – `.mp4/.webm/.mkv/.mov` need `ffmpeg`; `.gif` works without it.
+* **Film output** – `.mp4/.webm/.mkv/.mov` need `ffmpeg` (on `PATH`, or uncommented in `pixi.toml`); `.gif` works without it.

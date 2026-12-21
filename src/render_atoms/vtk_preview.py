@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -42,10 +43,33 @@ try:
     import vtkmodules.vtkInteractionStyle  # noqa: F401
     import vtkmodules.vtkRenderingFreeType  # noqa: F401
     import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+    try:
+        from vtkmodules.vtkRenderingOpenGL2 import vtkEGLRenderWindow
+    except Exception:
+        vtkEGLRenderWindow = None
 
     VTK_AVAILABLE = True
 except Exception:  # pragma: no cover
+    vtkEGLRenderWindow = None
     VTK_AVAILABLE = False
+
+
+def _create_offscreen_render_window():
+    """Prefer headless EGL on Linux to avoid X11 warnings and Qt/Wayland context conflicts."""
+    if sys.platform.startswith("linux") and vtkEGLRenderWindow is not None:
+        try:
+            egl_rw = vtkEGLRenderWindow()
+            if egl_rw.GetNumberOfDevices() > 0:
+                egl_rw.SetOffScreenRendering(True)
+                egl_rw.SetMultiSamples(0)
+                return egl_rw
+            egl_rw.Finalize()
+        except Exception:
+            pass
+    rw = vtkRenderWindow()
+    rw.SetOffScreenRendering(True)
+    rw.SetMultiSamples(0)
+    return rw
 
 
 def _linear_to_srgb(val: float) -> float:
@@ -234,14 +258,17 @@ class VtkImageProvider(QQuickImageProvider):
 
     def __init__(self) -> None:
         super().__init__(QQuickImageProvider.ImageType.Image)
+        self._lock = threading.Lock()
         self._image = QImage(320, 240, QImage.Format.Format_RGB888)
         self._image.fill(0xF8FAFC)
 
     def set_image(self, image: QImage) -> None:
-        self._image = image
+        with self._lock:
+            self._image = image
 
     def requestImage(self, _id: str, size: QSize, _requested_size: QSize) -> QImage:  # noqa: N802
-        img = self._image
+        with self._lock:
+            img = self._image
         if size is not None:
             size.setWidth(img.width())
             size.setHeight(img.height())
@@ -259,9 +286,7 @@ class VtkStructureRenderer:
         self._renderer.SetUseDepthPeeling(False)
         self._renderer.AutomaticLightCreationOff()
 
-        self._rw = vtkRenderWindow()
-        self._rw.SetOffScreenRendering(True)
-        self._rw.SetMultiSamples(4)
+        self._rw = _create_offscreen_render_window()
         self._rw.SetSize(640, 480)
         self._rw.AddRenderer(self._renderer)
 
@@ -269,6 +294,7 @@ class VtkStructureRenderer:
         self._w2i.SetInput(self._rw)
         self._w2i.SetInputBufferTypeToRGB()
         self._w2i.ReadFrontBufferOff()
+        self._w2i.ShouldRerenderOff()
 
         self._traj_key: Optional[tuple[Any, ...]] = None
         self._atoms_list: list[Any] = []
@@ -279,7 +305,25 @@ class VtkStructureRenderer:
         self._actors: list[vtkActor] = []
         self._gizmo_actors: list[vtkActor] = []
         self._ibl_scale_cached: Optional[float] = None
+        self._lighting_key: Optional[tuple[Any, ...]] = None
+        self._use_fxaa: Optional[bool] = None
+        self._max_atom_radius: float = 1.5
         self._active_size: tuple[int, int] = (640, 480)
+
+    def close(self) -> None:
+        """Release any bound GL/EGL context and finalize the offscreen render window."""
+        rw = getattr(self, "_rw", None)
+        if rw is None:
+            return
+        try:
+            if hasattr(rw, "ReleaseCurrent"):
+                rw.ReleaseCurrent()
+        except Exception:
+            pass
+        try:
+            rw.Finalize()
+        except Exception:
+            pass
 
     def _ensure_trajectory(self, cfg: rm.RenderConfig) -> tuple[tuple[Any, ...], int]:
         input_path = Path(cfg.input_file).expanduser().resolve()
@@ -405,7 +449,8 @@ class VtkStructureRenderer:
                         continue
                 bonds.append({"i": a, "j": b, "sym_i": syms[a], "sym_j": syms[b]})
 
-        max_atom_r = float(np.max(np.linalg.norm(pos_arr, axis=1) + 1.5)) if n_expanded else 1.0
+        max_pos_norm = float(np.max(np.linalg.norm(pos_arr, axis=1))) if n_expanded else 0.0
+        max_atom_r = max_pos_norm + 1.5 if n_expanded else 1.0
         max_cell_r = float(np.max(np.linalg.norm(cell_corners, axis=1))) if len(cell_corners) else 0.0
         frame_bbox_r = max(1.0, max_atom_r, max_cell_r)
 
@@ -416,6 +461,8 @@ class VtkStructureRenderer:
             "cell_corners": [[float(c) for c in pt] for pt in cell_corners],
             "cell_edges": cell_edges,
             "bbox_radius": frame_bbox_r,
+            "max_pos_norm": max_pos_norm,
+            "max_cell_r": max_cell_r,
         }
         self._frame_cache[fkey] = frame_dict
         return fkey, frame_dict
@@ -435,6 +482,7 @@ class VtkStructureRenderer:
             frame_key,
             cfg.color_scheme,
             cfg.material,
+            cfg.representation,
             atom_overrides_items,
             bool(cfg.unit_cell),
             bool(reflect_materials),
@@ -458,7 +506,13 @@ class VtkStructureRenderer:
             color_scheme=cfg.color_scheme,
             material_preset=cfg.material,
             atom_color_overrides=atom_color_overrides,
+            representation=cfg.representation,
         )
+        self._max_atom_radius = max(
+            (float(s["radius"]) for s in element_styles.values()),
+            default=1.5,
+        )
+        bond_radius = rm._representation_bond_radius(cfg.representation)
 
         # Group atoms by element
         atoms_by_el: dict[str, list[list[float]]] = {}
@@ -493,32 +547,33 @@ class VtkStructureRenderer:
             self._renderer.AddActor(actor)
             self._actors.append(actor)
 
-        # Group two-tone half-bonds by element
-        bonds_by_el: dict[str, list[tuple[list[float], list[float]]]] = {}
-        for b in bonds:
-            pi = atoms[b["i"]]["pos"]
-            pj = atoms[b["j"]]["pos"]
-            mid = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])]
-            bonds_by_el.setdefault(b["sym_i"], []).append((pi, mid))
-            bonds_by_el.setdefault(b["sym_j"], []).append((mid, pj))
+        # Group two-tone half-bonds by element (skip for bondless representations like CPK/covalent)
+        if bond_radius > 0.0:
+            bonds_by_el: dict[str, list[tuple[list[float], list[float]]]] = {}
+            for b in bonds:
+                pi = atoms[b["i"]]["pos"]
+                pj = atoms[b["j"]]["pos"]
+                mid = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])]
+                bonds_by_el.setdefault(b["sym_i"], []).append((pi, mid))
+                bonds_by_el.setdefault(b["sym_j"], []).append((mid, pj))
 
-        for sym, segs in sorted(bonds_by_el.items()):
-            actor = _make_tube_actor(segs, radius=float(rm.BOND_RADIUS), sides=tube_sides)
-            if actor is None:
-                continue
-            style = element_styles.get(sym)
-            if style is not None:
-                bc = style["base_color"]
-                srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
-            else:
-                srgb = (0.55, 0.60, 0.68)
-                style = {"metallic": 0.45, "roughness": 0.14, "coat_weight": 0.70, "coat_roughness": 0.04, "shader": "principled"}
-            if reflect_materials:
-                _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
-            else:
-                _apply_plain_material(actor.GetProperty(), srgb)
-            self._renderer.AddActor(actor)
-            self._actors.append(actor)
+            for sym, segs in sorted(bonds_by_el.items()):
+                actor = _make_tube_actor(segs, radius=bond_radius, sides=tube_sides)
+                if actor is None:
+                    continue
+                style = element_styles.get(sym)
+                if style is not None:
+                    bc = style["base_color"]
+                    srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+                else:
+                    srgb = (0.55, 0.60, 0.68)
+                    style = {"metallic": 0.45, "roughness": 0.14, "coat_weight": 0.70, "coat_roughness": 0.04, "shader": "principled"}
+                if reflect_materials:
+                    _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
+                else:
+                    _apply_plain_material(actor.GetProperty(), srgb)
+                self._renderer.AddActor(actor)
+                self._actors.append(actor)
 
         # Unit cell wireframe matching render_atoms._build_unit_cell
         corners = frame["cell_corners"]
@@ -679,6 +734,32 @@ class VtkStructureRenderer:
         reflect_lights: bool = True,
         show_lights: bool = False,
     ) -> None:
+        lights_sig = tuple(
+            (
+                str(lt.get("name", "")),
+                str(lt.get("space", "camera")),
+                tuple(round(float(v), 5) for v in lt.get("location", ())),
+                tuple(round(float(v), 5) for v in lt.get("target", ())),
+                tuple(round(float(v), 5) for v in lt.get("color", ())),
+                round(float(lt.get("intensity", 4.0)), 5),
+            )
+            for lt in lighting.get("lights", [])
+        )
+        lighting_key = (
+            round(float(bbox_radius), 4),
+            tuple(round(float(x), 6) for x in (*cam_right, *cam_up, *cam_front)),
+            round(float(lighting.get("azimuth_deg", 0.0)), 4),
+            round(float(lighting.get("elevation_deg", 0.0)), 4),
+            round(float(lighting.get("exposure", -0.25)), 4),
+            round(float(lighting.get("env_strength", 1.15)), 4),
+            lights_sig,
+            bool(reflect_materials),
+            bool(reflect_lights),
+            bool(show_lights),
+        )
+        if lighting_key == self._lighting_key:
+            return
+
         self._renderer.RemoveAllLights()
 
         az = math.radians(float(lighting.get("azimuth_deg", 0.0)))
@@ -757,6 +838,8 @@ class VtkStructureRenderer:
         else:
             self._clear_gizmos()
 
+        self._lighting_key = lighting_key
+
     def _apply_background(self, bg: dict[str, Any]) -> None:
         if bg["mode"] == "studio":
             self._renderer.GradientBackgroundOn()
@@ -776,6 +859,7 @@ class VtkStructureRenderer:
         cfg: rm.RenderConfig,
         frame_index: int = 0,
         max_dim: int = 720,
+        use_fxaa: bool = True,
         reflect_materials: bool = True,
         reflect_lights: bool = True,
         show_lights: bool = False,
@@ -794,12 +878,23 @@ class VtkStructureRenderer:
             self._rw.SetSize(ren_w, ren_h)
             self._active_size = (ren_w, ren_h)
 
+        want_fxaa = bool(use_fxaa)
+        if want_fxaa != self._use_fxaa:
+            self._renderer.SetUseFXAA(want_fxaa)
+            self._use_fxaa = want_fxaa
+
         traj_key, total_frames = self._ensure_trajectory(cfg)
         clamped_idx = max(0, min(int(frame_index), total_frames - 1))
         frame_key, frame = self._ensure_frame(cfg, clamped_idx)
         bbox_radius = max(self._global_bbox_r, float(frame["bbox_radius"]))
 
         self._ensure_actors(cfg, traj_key, frame_key, frame, bbox_radius, reflect_materials=reflect_materials)
+        rep_bbox_r = max(
+            1.0,
+            float(frame.get("max_pos_norm", 0.0)) + self._max_atom_radius,
+            float(frame.get("max_cell_r", 0.0)),
+        )
+        bbox_radius = max(bbox_radius, rep_bbox_r)
 
         rx, ry, rz = cfg.effective_rotation()
         self._apply_transform(rx, ry, rz)
@@ -826,16 +921,20 @@ class VtkStructureRenderer:
         bg = rm._parse_bg_color(cfg.bg_color)
         self._apply_background(bg)
 
-        self._rw.Render()
-        self._w2i.Modified()
-        self._w2i.Update()
+        try:
+            self._rw.Render()
+            self._w2i.Modified()
+            self._w2i.Update()
 
-        vtk_img = self._w2i.GetOutput()
-        w, h, _ = vtk_img.GetDimensions()
-        arr = vtk_to_numpy(vtk_img.GetPointData().GetScalars()).reshape(h, w, 3)
-        # OpenGL framebuffer is bottom-up; flip vertically for top-down QImage
-        flipped = np.ascontiguousarray(arr[::-1, :, :])
-        qimg = QImage(flipped.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+            vtk_img = self._w2i.GetOutput()
+            w, h, _ = vtk_img.GetDimensions()
+            arr = vtk_to_numpy(vtk_img.GetPointData().GetScalars()).reshape(h, w, 3)
+            # OpenGL framebuffer is bottom-up; flip vertically for top-down QImage
+            flipped = np.ascontiguousarray(arr[::-1, :, :])
+            qimg = QImage(flipped.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        finally:
+            if hasattr(self._rw, "ReleaseCurrent"):
+                self._rw.ReleaseCurrent()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         base_info = f"{len(frame['atoms'])} atoms · {len(frame['bonds'])} bonds · {elapsed_ms:.0f} ms"

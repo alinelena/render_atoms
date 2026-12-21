@@ -14,6 +14,8 @@ import re
 import shlex
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -145,6 +147,111 @@ def _camera_basis(view_dir: tuple[float, float, float]) -> tuple[np.ndarray, np.
     return cam_right, cam_up, cam_front
 
 
+class _VtkRenderWorker(QObject):
+    """Runs VTK offscreen rendering on a dedicated thread with 1-slot coalescing."""
+
+    frameReady = Signal(int, object, str, int, int)
+    frameFailed = Signal(int, str)
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._cond = threading.Condition()
+        self._pending: Optional[tuple[Any, ...]] = None
+        self._stop = False
+        self._thread: Optional[threading.Thread] = None
+
+    def submit(
+        self,
+        req_id: int,
+        cfg: rm.RenderConfig,
+        frame_index: int,
+        max_dim: int,
+        use_fxaa: bool,
+        reflect_materials: bool,
+        reflect_lights: bool,
+        show_lights: bool,
+    ) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="render-atoms-vtk",
+                    daemon=True,
+                )
+                self._thread.start()
+            self._pending = (
+                req_id,
+                cfg,
+                frame_index,
+                max_dim,
+                use_fxaa,
+                reflect_materials,
+                reflect_lights,
+                show_lights,
+            )
+            self._cond.notify()
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+            th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=3.0)
+
+    def _run(self) -> None:
+        renderer: Optional[VtkStructureRenderer] = None
+        try:
+            while True:
+                with self._cond:
+                    while self._pending is None and not self._stop:
+                        self._cond.wait()
+                    if self._stop:
+                        break
+                    req = self._pending
+                    self._pending = None
+
+                (
+                    req_id,
+                    cfg,
+                    frame_index,
+                    max_dim,
+                    use_fxaa,
+                    reflect_materials,
+                    reflect_lights,
+                    show_lights,
+                ) = req
+                try:
+                    if renderer is None:
+                        renderer = VtkStructureRenderer()
+                    qimg, info, total_frames, clamped_idx = renderer.render_qimage(
+                        cfg,
+                        frame_index=frame_index,
+                        max_dim=max_dim,
+                        use_fxaa=use_fxaa,
+                        reflect_materials=reflect_materials,
+                        reflect_lights=reflect_lights,
+                        show_lights=show_lights,
+                    )
+                except Exception as exc:
+                    with self._cond:
+                        stopped = self._stop
+                    if not stopped:
+                        self.frameFailed.emit(req_id, str(exc))
+                    continue
+
+                with self._cond:
+                    stopped = self._stop
+                if not stopped:
+                    self.frameReady.emit(req_id, qimg, info, total_frames, clamped_idx)
+        finally:
+            if renderer is not None:
+                renderer.close()
+
+
 class RenderController(QObject):
     """QObject bridge between gui.qml and render_atoms.core."""
 
@@ -168,6 +275,7 @@ class RenderController(QObject):
     # Style signals
     colorSchemeChanged = Signal()
     materialChanged = Signal()
+    representationChanged = Signal()
     bgColorChanged = Signal()
     atomColorsChanged = Signal()
 
@@ -240,7 +348,14 @@ class RenderController(QObject):
         self._preview_rev = 0
         self._live_rev = 0
         self._image_provider = image_provider
-        self._vtk_renderer: Optional[VtkStructureRenderer] = None
+        self._vtk_worker: Optional[_VtkRenderWorker] = None
+        self._render_req_id = 0
+        self._last_applied_req_id = 0
+        self._last_completed_req_id = 0
+        if VTK_AVAILABLE and image_provider is not None:
+            self._vtk_worker = _VtkRenderWorker(self)
+            self._vtk_worker.frameReady.connect(self._on_vtk_frame_ready)
+            self._vtk_worker.frameFailed.connect(self._on_vtk_frame_failed)
         self._custom_lights: list[rm.LightConfig] = []
         self._blender_exe: Optional[str] = None
         self._ffmpeg_exe: Optional[str] = None
@@ -266,8 +381,13 @@ class RenderController(QObject):
 
         self._live_timer = QTimer(self)
         self._live_timer.setSingleShot(True)
-        self._live_timer.setInterval(25)
-        self._live_timer.timeout.connect(self._render_live_preview)
+        self._live_timer.setInterval(16)
+        self._live_timer.timeout.connect(self._on_live_timer)
+
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(140)
+        self._settle_timer.timeout.connect(self._on_settle_timer)
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(42)
@@ -290,6 +410,10 @@ class RenderController(QObject):
     @Property("QStringList", constant=True)
     def materialPresets(self) -> list[str]:
         return list(rm.MATERIAL_PRESETS)
+
+    @Property("QStringList", constant=True)
+    def representationStyles(self) -> list[str]:
+        return list(rm.REPRESENTATION_STYLES)
 
     @Property("QStringList", constant=True)
     def projectionModes(self) -> list[str]:
@@ -316,6 +440,13 @@ class RenderController(QObject):
             return
         self._live_timer.start()
 
+    def _on_live_timer(self) -> None:
+        self._request_live_preview(interactive=True)
+
+    def _on_settle_timer(self) -> None:
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+
     def _set_playing(self, playing: bool) -> None:
         if playing and self._frame_count <= 1:
             playing = False
@@ -328,6 +459,8 @@ class RenderController(QObject):
             self._play_timer.start()
         else:
             self._play_timer.stop()
+            if self._preview_mode == "live" and self._frame_count > 1 and VTK_AVAILABLE:
+                self._request_live_preview(interactive=False)
         self.isPlayingChanged.emit()
 
     def _on_playback_tick(self) -> None:
@@ -343,7 +476,7 @@ class RenderController(QObject):
                 return
         self._current_frame = next_idx
         self.currentFrameChanged.emit()
-        self._render_live_preview()
+        self._request_live_preview(interactive=True)
 
     def _set_fps(self, value: float) -> None:
         v = float(value)
@@ -355,25 +488,50 @@ class RenderController(QObject):
         if self._is_playing:
             self._play_timer.setInterval(max(16, int(round(1000.0 / max(1.0, self._fps)))))
 
-    def _render_live_preview(self) -> None:
-        if not VTK_AVAILABLE or self._image_provider is None:
-            return
+    def _request_live_preview(self, interactive: bool = False) -> int:
+        if not VTK_AVAILABLE or self._image_provider is None or self._vtk_worker is None:
+            return 0
         try:
             cfg = self.build_config()
-            if self._vtk_renderer is None:
-                self._vtk_renderer = VtkStructureRenderer()
-            qimg, info, total_frames, clamped_idx = self._vtk_renderer.render_qimage(
-                cfg,
-                frame_index=self._current_frame,
-                reflect_materials=self._reflect_materials,
-                reflect_lights=self._reflect_lights,
-                show_lights=self._show_lights,
-            )
         except Exception as exc:
             self._live_info_text = f"Preview error: {exc}"
             self.liveInfoTextChanged.emit()
             self._set_playing(False)
+            return 0
+        self._render_req_id += 1
+        req_id = self._render_req_id
+        self._vtk_worker.submit(
+            req_id,
+            cfg,
+            frame_index=self._current_frame,
+            max_dim=480 if interactive else 720,
+            use_fxaa=not interactive,
+            reflect_materials=self._reflect_materials,
+            reflect_lights=self._reflect_lights,
+            show_lights=self._show_lights,
+        )
+        if interactive:
+            self._settle_timer.start()
+        else:
+            self._settle_timer.stop()
+        return req_id
+
+    def _render_live_preview(self) -> None:
+        self._request_live_preview(interactive=False)
+
+    @Slot(int, object, str, int, int)
+    def _on_vtk_frame_ready(
+        self,
+        req_id: int,
+        qimg: object,
+        info: str,
+        total_frames: int,
+        clamped_idx: int,
+    ) -> None:
+        self._last_completed_req_id = max(self._last_completed_req_id, req_id)
+        if req_id < self._last_applied_req_id or self._image_provider is None:
             return
+        self._last_applied_req_id = req_id
         if total_frames != self._frame_count:
             self._frame_count = total_frames
             self.frameCountChanged.emit()
@@ -389,6 +547,38 @@ class RenderController(QObject):
         self.livePreviewSourceChanged.emit()
         self.liveInfoTextChanged.emit()
 
+    @Slot(int, str)
+    def _on_vtk_frame_failed(self, req_id: int, error_msg: str) -> None:
+        self._last_completed_req_id = max(self._last_completed_req_id, req_id)
+        if req_id < self._last_applied_req_id:
+            return
+        self._last_applied_req_id = req_id
+        self._live_info_text = f"Preview error: {error_msg}"
+        self.liveInfoTextChanged.emit()
+        self._set_playing(False)
+
+    def wait_for_preview(self, timeout_ms: int = 15000) -> bool:
+        """Request a full-quality preview and pump Qt events until it completes."""
+        target = self._request_live_preview(interactive=False)
+        if target == 0:
+            return False
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while self._last_completed_req_id < target and time.monotonic() < deadline:
+            QGuiApplication.processEvents()
+            time.sleep(0.01)
+        QGuiApplication.processEvents()
+        return self._last_completed_req_id >= target
+
+    @Slot()
+    def shutdown(self) -> None:
+        """Stop timers, cancel any Blender render, and cleanly terminate the VTK worker."""
+        self._live_timer.stop()
+        self._settle_timer.stop()
+        self.pausePlayback()
+        self.cancelRender()
+        if self._vtk_worker is not None:
+            self._vtk_worker.shutdown()
+
     def _set_preview_mode(self, mode: str) -> None:
         m = mode.strip().lower()
         if m == "live" and not VTK_AVAILABLE:
@@ -400,7 +590,7 @@ class RenderController(QObject):
         self._preview_mode = m
         self.previewModeChanged.emit()
         if m == "live":
-            self._render_live_preview()
+            self._request_live_preview(interactive=False)
 
     def _set_status(self, text: str) -> None:
         if self._status_text != text:
@@ -448,6 +638,7 @@ class RenderController(QObject):
 
         self._color_scheme = str(cfg.color_scheme)
         self._material = str(cfg.material)
+        self._representation = str(cfg.representation)
         self._bg_color = str(cfg.bg_color)
         self._atom_colors = ", ".join(f"{el}={col}" for el, col in cfg.atom_color.items())
 
@@ -506,6 +697,7 @@ class RenderController(QObject):
                 self.unitCellChanged,
                 self.colorSchemeChanged,
                 self.materialChanged,
+                self.representationChanged,
                 self.bgColorChanged,
                 self.atomColorsChanged,
                 self.projectionChanged,
@@ -576,6 +768,7 @@ class RenderController(QObject):
             "boundary": self._boundary,
             "color_scheme": self._color_scheme,
             "material": self._material,
+            "representation": self._representation,
             "atom_color": atom_color_dict,
             "bg_color": self._bg_color.strip(),
             "rotate": (0.0, 0.0, 0.0),
@@ -646,6 +839,8 @@ class RenderController(QObject):
             parts.extend(["--color-scheme", self._color_scheme])
         if self._material != "shiny":
             parts.extend(["--material", self._material])
+        if self._representation != "ball+stick":
+            parts.extend(["--representation", self._representation])
         if self._bg_color.strip() and self._bg_color.strip().lower() != "white":
             parts.extend(["--bg-color", self._bg_color.strip()])
         if self._atom_colors.strip():
@@ -811,7 +1006,7 @@ class RenderController(QObject):
         self.rzChanged.emit()
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
-            self._render_live_preview()
+            self._request_live_preview(interactive=True)
 
     @Slot(float)
     def zoomBy(self, factor: float) -> None:
@@ -823,7 +1018,7 @@ class RenderController(QObject):
         self.zoomChanged.emit()
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
-            self._render_live_preview()
+            self._request_live_preview(interactive=True)
 
     @Slot()
     def resetZoom(self) -> None:
@@ -833,7 +1028,7 @@ class RenderController(QObject):
         self.zoomChanged.emit()
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
-            self._render_live_preview()
+            self._request_live_preview(interactive=False)
 
     @Slot(float, float)
     def dragLights(self, dx: float, dy: float) -> None:
@@ -849,12 +1044,12 @@ class RenderController(QObject):
         self.lightElevationChanged.emit()
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
-            self._render_live_preview()
+            self._request_live_preview(interactive=True)
 
     @Slot()
     def refreshLivePreview(self) -> None:
         if VTK_AVAILABLE and self._image_provider is not None:
-            self._render_live_preview()
+            self._request_live_preview(interactive=False)
 
     @Slot()
     def togglePlay(self) -> None:
@@ -875,7 +1070,7 @@ class RenderController(QObject):
             self._current_frame = clamped
             self.currentFrameChanged.emit()
         if self._preview_mode == "live" and VTK_AVAILABLE:
-            self._render_live_preview()
+            self._request_live_preview(interactive=True)
 
     @Slot(int)
     def stepFrame(self, delta: int) -> None:
@@ -1094,10 +1289,11 @@ class RenderController(QObject):
         signal.emit()
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
-            self._render_live_preview()
+            self._request_live_preview(interactive=False)
 
     colorScheme = Property(str, lambda self: self._color_scheme, lambda self, v: self._set_instant_attr("_color_scheme", v, self.colorSchemeChanged), notify=colorSchemeChanged)
     material = Property(str, lambda self: self._material, lambda self, v: self._set_instant_attr("_material", v, self.materialChanged), notify=materialChanged)
+    representation = Property(str, lambda self: self._representation, lambda self, v: self._set_instant_attr("_representation", v, self.representationChanged), notify=representationChanged)
     bgColor = Property(str, lambda self: self._bg_color, lambda self, v: self._set_attr("_bg_color", v, self.bgColorChanged), notify=bgColorChanged)
     atomColors = Property(str, lambda self: self._atom_colors, lambda self, v: self._set_attr("_atom_colors", v, self.atomColorsChanged), notify=atomColorsChanged)
 
@@ -1171,8 +1367,7 @@ def launch_gui(
 
     provider = VtkImageProvider() if VTK_AVAILABLE else None
     ctrl = RenderController(initial_config=initial_config, image_provider=provider)
-    app.aboutToQuit.connect(ctrl.pausePlayback)
-    app.aboutToQuit.connect(ctrl.cancelRender)
+    app.aboutToQuit.connect(ctrl.shutdown)
 
     engine = QQmlApplicationEngine()
     if provider is not None:
@@ -1184,15 +1379,18 @@ def launch_gui(
     if not roots:
         raise RuntimeError(f"Failed to load QML interface from {QML_FILE}")
 
-    if VTK_AVAILABLE:
-        ctrl.refreshLivePreview()
-
     if screenshot_out:
+        if VTK_AVAILABLE:
+            ctrl.wait_for_preview(timeout_ms=15000)
         win = roots[0]
         app.processEvents()
         app.processEvents()
         win.grabWindow().save(screenshot_out)
+        ctrl.shutdown()
         return 0
+
+    if VTK_AVAILABLE:
+        QTimer.singleShot(0, ctrl.refreshLivePreview)
 
     return app.exec()
 

@@ -375,7 +375,21 @@ ApplicationWindow {
                             y: 12
                             spacing: 10
 
-                            SectionHeading { text: "Palette & Materials" }
+                            SectionHeading { text: "Representation, Palette & Materials" }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                FormLabel { text: "Representation" }
+                                ComboBox {
+                                    id: representationCombo
+                                    objectName: "representationCombo"
+                                    Layout.fillWidth: true
+                                    model: ctrl.representationStyles
+                                    currentIndex: Math.max(0, ctrl.representationStyles.indexOf(ctrl.representation))
+                                    onActivated: function(idx) { ctrl.representation = ctrl.representationStyles[idx] }
+                                    Binding { target: representationCombo; property: "currentIndex"; value: Math.max(0, ctrl.representationStyles.indexOf(ctrl.representation)) }
+                                }
+                            }
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -1169,7 +1183,7 @@ ApplicationWindow {
                         Item { Layout.fillWidth: true }
 
                         Label {
-                            text: ctrl.projection + " · " + ctrl.colorScheme + " · " + ctrl.material + " · " + ctrl.lightPreset
+                            text: ctrl.representation + " · " + ctrl.projection + " · " + ctrl.colorScheme + " · " + ctrl.material + " · " + ctrl.lightPreset
                             font.pixelSize: 11
                             color: "#64748b"
                         }
@@ -1333,7 +1347,9 @@ ApplicationWindow {
                                          && !ctrl.isRendering
 
                                 Label {
-                                    text: ctrl.previewMode === "live" ? "No live preview yet" : "No Blender render yet"
+                                    text: ctrl.previewMode === "live"
+                                          ? (ctrl.inputFile !== "" ? "Loading live preview…" : "No live preview yet")
+                                          : "No Blender render yet"
                                     font.pixelSize: 15
                                     font.weight: Font.DemiBold
                                     color: "#475569"
@@ -1341,7 +1357,9 @@ ApplicationWindow {
                                 }
                                 Label {
                                     text: ctrl.previewMode === "live"
-                                          ? "Select a valid structure file to preview with VTK."
+                                          ? (ctrl.inputFile !== ""
+                                             ? "Preparing structure geometry and shaders in the background."
+                                             : "Select a valid structure file to preview with VTK.")
                                           : "Adjust options on the left and click Render."
                                     font.pixelSize: 12
                                     color: "#94a3b8"

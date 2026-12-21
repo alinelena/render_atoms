@@ -202,6 +202,50 @@ MATERIAL_DESCRIPTIONS = {
     "glass":    "Translucent Fresnel crystal/glass finish (alias: crystal)",
 }
 
+REPRESENTATION_STYLES = ("ball+stick", "stick", "wire", "cpk", "covalent", "ball+wire")
+
+REPRESENTATION_ALIASES = {
+    "ball-and-stick": "ball+stick",
+    "ball_and_stick": "ball+stick",
+    "ball_stick": "ball+stick",
+    "ballstick": "ball+stick",
+    "bs": "ball+stick",
+    "sticks": "stick",
+    "licorice": "stick",
+    "tube": "stick",
+    "tubes": "stick",
+    "wireframe": "wire",
+    "line": "wire",
+    "lines": "wire",
+    "vdw": "cpk",
+    "spacefill": "cpk",
+    "space-filling": "cpk",
+    "space_filling": "cpk",
+    "spheres": "cpk",
+    "cov": "covalent",
+    "balls": "covalent",
+    "ball-wire": "ball+wire",
+    "ball_wire": "ball+wire",
+}
+
+REPRESENTATION_DESCRIPTIONS = {
+    "ball+stick": "Spheres for atoms connected by cylindrical bonds (default)",
+    "stick":      "Equal-radius bonds and joint spheres (aliases: licorice, tube)",
+    "wire":       "Thin wireframe lines with matching joints (aliases: wireframe, line)",
+    "cpk":        "Space-filling van der Waals spheres without bonds (aliases: vdw, spacefill)",
+    "covalent":   "Covalent-radius spheres without bonds (aliases: cov, balls)",
+    "ball+wire":  "Compact atom spheres connected by thin wire bonds",
+}
+
+REPRESENTATION_BOND_RADIUS = {
+    "ball+stick": BOND_RADIUS,
+    "stick": 0.17,
+    "wire": 0.045,
+    "cpk": 0.0,
+    "covalent": 0.0,
+    "ball+wire": 0.055,
+}
+
 # Fallback VESTA sRGB [0..1] colors if pymatgen is unavailable
 VESTA_FALLBACK_SRGB: dict[str, tuple[float, float, float]] = {
     "H":  (1.000, 0.800, 0.800),
@@ -347,6 +391,20 @@ def _resolve_material_preset(name: str) -> str:
     raise ValueError(f"Unknown material preset {name!r}. Choose from: {', '.join(all_names)}.")
 
 
+def _resolve_representation(value: str) -> str:
+    key = value.strip().lower()
+    if key in REPRESENTATION_STYLES:
+        return key
+    if key in REPRESENTATION_ALIASES:
+        return REPRESENTATION_ALIASES[key]
+    all_names = list(REPRESENTATION_STYLES) + sorted(REPRESENTATION_ALIASES)
+    raise ValueError(f"Unknown representation {value!r}. Choose from: {', '.join(all_names)}.")
+
+
+def _representation_bond_radius(representation: str) -> float:
+    return float(REPRESENTATION_BOND_RADIUS[_resolve_representation(representation)])
+
+
 def _parse_atom_color_overrides(specs: list[str] | None) -> dict[str, tuple[float, float, float]]:
     """Parse repeatable EL=COLOR strings into {Element: (lin_r, lin_g, lin_b)}."""
     overrides: dict[str, tuple[float, float, float]] = {}
@@ -433,6 +491,9 @@ def _print_presets() -> None:
     print("\nMaterial presets (--material / --material-style):")
     for name in MATERIAL_PRESETS:
         print(f"  {name:<10} {MATERIAL_DESCRIPTIONS[name]}")
+    print("\nRepresentations (--representation / --style / --rep):")
+    for name in REPRESENTATION_STYLES:
+        print(f"  {name:<11} {REPRESENTATION_DESCRIPTIONS[name]}")
     print("\nLighting presets (--light-preset / --lighting):")
     for name, desc in LIGHT_PRESET_DESCRIPTIONS.items():
         print(f"  {name:<10} {desc}")
@@ -448,12 +509,19 @@ def _build_element_styles(
     color_scheme: str = "studio",
     material_preset: str = "shiny",
     atom_color_overrides: dict[str, tuple[float, float, float]] | None = None,
+    representation: str = "ball+stick",
 ) -> dict[str, dict]:
     """Build Principled/Glass BSDF & Line Art SVG style definitions for each element."""
     import numpy as np
-    from ase.data import atomic_numbers, covalent_radii
+    from ase.data import atomic_numbers, covalent_radii, vdw_radii
     from ase.data.colors import cpk_colors, jmol_colors
 
+    try:
+        from ase.data.vdw_alvarez import vdw_radii as vdw_radii_alvarez
+    except Exception:
+        vdw_radii_alvarez = None
+
+    rep = _resolve_representation(representation)
     overrides = atom_color_overrides or {}
     vesta_colors = _load_vesta_colors() if color_scheme == "vesta" else {}
 
@@ -461,13 +529,34 @@ def _build_element_styles(
     for sym in sorted(set(symbols)):
         is_metal = sym not in NON_METALS
         z = atomic_numbers.get(sym, 0)
+        r_cov = float(covalent_radii[z]) if z > 0 else 0.0
 
         # Radius
         if sym in CURATED_ELEMENT_STYLES:
-            rad = float(CURATED_ELEMENT_STYLES[sym][0])
+            base_rad = float(CURATED_ELEMENT_STYLES[sym][0])
         else:
-            r_cov = float(covalent_radii[z]) if z > 0 else 0.0
-            rad = float(np.clip(0.58 * r_cov, 0.28, 0.85)) if r_cov > 0 else 0.50
+            base_rad = float(np.clip(0.58 * r_cov, 0.28, 0.85)) if r_cov > 0 else 0.50
+
+        if rep == "ball+stick":
+            rad = base_rad
+        elif rep == "ball+wire":
+            rad = max(0.18, 0.60 * base_rad)
+        elif rep == "stick":
+            rad = float(REPRESENTATION_BOND_RADIUS["stick"])
+        elif rep == "wire":
+            rad = float(REPRESENTATION_BOND_RADIUS["wire"])
+        elif rep == "cpk":
+            r_vdw = float(vdw_radii[z]) if z > 0 and z < len(vdw_radii) else float("nan")
+            if not (math.isfinite(r_vdw) and r_vdw > 0.0) and vdw_radii_alvarez is not None and z > 0 and z < len(vdw_radii_alvarez):
+                r_vdw = float(vdw_radii_alvarez[z])
+            if math.isfinite(r_vdw) and r_vdw > 0.0:
+                rad = r_vdw
+            else:
+                rad = max(1.55 * r_cov, 1.50) if r_cov > 0.0 else 1.70
+        elif rep == "covalent":
+            rad = r_cov if r_cov > 0.0 else 0.75
+        else:
+            rad = base_rad
 
         # Base colour (linear RGB)
         overridden = sym in overrides
@@ -815,10 +904,14 @@ def extract_trajectory(
     material_preset: str = "shiny",
     atom_color_overrides: dict[str, tuple[float, float, float]] | None = None,
     rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    representation: str = "ball+stick",
 ) -> dict:
     """Read one or more frames from any CIF, EXTXYZ, or XYZ file for Blender."""
     import numpy as np
     from ase.io import read as ase_read
+
+    rep = _resolve_representation(representation)
+    bond_radius = _representation_bond_radius(rep)
 
     ase_index = _parse_frame_index(frame_spec)
     loaded = ase_read(str(input_path), index=ase_index)
@@ -843,6 +936,7 @@ def extract_trajectory(
         color_scheme=color_scheme,
         material_preset=material_preset,
         atom_color_overrides=atom_color_overrides,
+        representation=rep,
     )
 
     # Consistent centering across frames:
@@ -948,17 +1042,18 @@ def extract_trajectory(
     first = frames_out[0]
     cell_info = "periodic" if first["has_cell"] else "non-periodic"
     rot_info = f", rot=({rx_deg:g}, {ry_deg:g}, {rz_deg:g}) deg" if has_rot else ""
+    rep_info = f", rep={rep}" if rep != "ball+stick" else ""
     if is_traj:
         print(
             f"Extracted {input_path.name} ({len(frames_out)} frames, {cell_info}, "
-            f"colors={color_scheme}, material={material_preset}{rot_info}): "
+            f"colors={color_scheme}, material={material_preset}{rep_info}{rot_info}): "
             f"frame0={len(first['atoms'])} atoms {first['element_counts']}, "
             f"{len(first['bonds'])} bonds, global_bbox_radius={global_bbox_r:.2f} A"
         )
     else:
         print(
             f"Extracted {input_path.name} (frame {frame_spec if frame_spec is not None else 0}, "
-            f"{cell_info}, colors={color_scheme}, material={material_preset}{rot_info}): "
+            f"{cell_info}, colors={color_scheme}, material={material_preset}{rep_info}{rot_info}): "
             f"{len(first['atoms'])} atoms {first['element_counts']} "
             f"(home cell: {first['home_atom_count']}, added boundary: {len(first['atoms']) - first['home_atom_count']}), "
             f"{len(first['bonds'])} bonds, bbox_radius={global_bbox_r:.2f} A"
@@ -972,6 +1067,8 @@ def extract_trajectory(
         "boundary_mode": boundary_mode,
         "color_scheme": color_scheme,
         "material_preset": material_preset,
+        "representation": rep,
+        "bond_radius": bond_radius,
         "rotation_deg": [rx_deg, ry_deg, rz_deg],
         "element_styles": element_styles,
         "bbox_radius": global_bbox_r,
@@ -1370,6 +1467,7 @@ if typer is not None and ConfigDict is not None:
         boundary: Literal["vesta", "complete", "raw"] = "vesta"
         color_scheme: Literal["studio", "jmol", "vesta", "cpk", "vmd", "pymol", "pastel"] = "studio"
         material: str = "shiny"
+        representation: str = "ball+stick"
         atom_color: dict[str, str] = Field(default_factory=dict)
         bg_color: str = "white"
         rotate: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -1465,6 +1563,11 @@ if typer is not None and ConfigDict is not None:
         @classmethod
         def _validate_material(cls, v: str) -> str:
             return _resolve_material_preset(v)
+
+        @field_validator("representation")
+        @classmethod
+        def _validate_representation(cls, v: str) -> str:
+            return _resolve_representation(v)
 
         @field_validator("atom_color", mode="before")
         @classmethod
@@ -1635,6 +1738,7 @@ def run_stage1(cfg: "RenderConfig") -> None:
         material_preset=material_preset,
         atom_color_overrides=atom_color_overrides,
         rotation_deg=rotation_deg,
+        representation=cfg.representation,
     )
     data["bg"] = bg
     data["view_dir"] = view_dir
@@ -2127,12 +2231,18 @@ def _remove_lineart_objects() -> None:
         bpy.data.materials.remove(mat)
 
 
-def _build_bonds(atoms_data: list[dict], bonds_data: list[dict], materials: dict, root_col) -> None:
+def _build_bonds(
+    atoms_data: list[dict],
+    bonds_data: list[dict],
+    materials: dict,
+    root_col,
+    bond_radius: float = BOND_RADIUS,
+) -> None:
     import bmesh
     import bpy
     from mathutils import Vector
 
-    if not bonds_data:
+    if not bonds_data or bond_radius <= 0.0:
         return
 
     col = _make_collection("Bonds", root_col)
@@ -2152,8 +2262,8 @@ def _build_bonds(atoms_data: list[dict], bonds_data: list[dict], materials: dict
         if sj not in bms:
             bms[sj] = bmesh.new()
 
-        _add_cylinder_to_bm(bms[si], pi, mid, BOND_RADIUS, segments=20, cap_ends=False)
-        _add_cylinder_to_bm(bms[sj], mid, pj, BOND_RADIUS, segments=20, cap_ends=False)
+        _add_cylinder_to_bm(bms[si], pi, mid, bond_radius, segments=20, cap_ends=False)
+        _add_cylinder_to_bm(bms[sj], mid, pj, bond_radius, segments=20, cap_ends=False)
 
     for sym, bm in sorted(bms.items()):
         mesh = bpy.data.meshes.new(f"Mesh_Bonds_{sym}")
@@ -2720,6 +2830,7 @@ def run_blender_stage(argv: list[str]) -> None:
 
     element_styles = data["element_styles"]
     bbox_radius = float(data["bbox_radius"])
+    bond_radius = float(data.get("bond_radius", BOND_RADIUS))
     materials = _build_materials(element_styles)
 
     view_dir = data.get("view_dir") or (0.0, 0.0, 1.0)
@@ -2735,7 +2846,7 @@ def run_blender_stage(argv: list[str]) -> None:
     if not is_traj:
         frame_data = frames[0]
         _build_atoms(frame_data["atoms"], element_styles, materials, root_col, templates=atom_templates)
-        _build_bonds(frame_data["atoms"], frame_data["bonds"], materials, root_col)
+        _build_bonds(frame_data["atoms"], frame_data["bonds"], materials, root_col, bond_radius=bond_radius)
         if not args.no_unit_cell and frame_data["cell_corners"]:
             _build_unit_cell(frame_data["cell_corners"], frame_data["cell_edges"], bbox_radius, materials, root_col)
 
@@ -2763,7 +2874,7 @@ def run_blender_stage(argv: list[str]) -> None:
         _remove_lineart_objects()
 
         _build_atoms(frame_data["atoms"], element_styles, materials, root_col, templates=atom_templates)
-        _build_bonds(frame_data["atoms"], frame_data["bonds"], materials, root_col)
+        _build_bonds(frame_data["atoms"], frame_data["bonds"], materials, root_col, bond_radius=bond_radius)
         if not args.no_unit_cell and frame_data["cell_corners"]:
             _build_unit_cell(frame_data["cell_corners"], frame_data["cell_edges"], bbox_radius, materials, root_col)
 
@@ -2857,6 +2968,10 @@ if typer is not None:
         material: Annotated[
             Optional[str],
             typer.Option("--material", "--material-style", help="Material preset: shiny, glossy (plastic), satin (ceramic), matte (chalk/clay), metallic (metal), glass (crystal)."),
+        ] = None,
+        representation: Annotated[
+            Optional[str],
+            typer.Option("--representation", "--style", "--rep", help="Drawing representation: ball+stick (default), stick (licorice), wire (wireframe), cpk (vdw/spacefill), covalent, ball+wire."),
         ] = None,
         atom_color: Annotated[
             Optional[list[str]],
@@ -3034,6 +3149,7 @@ if typer is not None:
                 "boundary": boundary,
                 "color_scheme": color_scheme,
                 "material": material,
+                "representation": representation,
                 "bg_color": bg_color,
                 "rotate": rotate,
                 "rx": rx,
