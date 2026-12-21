@@ -610,6 +610,7 @@ class _VtkRenderWorker(QObject):
         reflect_materials: bool,
         reflect_lights: bool,
         show_lights: bool,
+        show_axes: bool = True,
     ) -> None:
         with self._cond:
             if self._stop:
@@ -631,6 +632,7 @@ class _VtkRenderWorker(QObject):
                 reflect_materials,
                 reflect_lights,
                 show_lights,
+                show_axes,
             )
             self._cond.notify()
 
@@ -665,6 +667,7 @@ class _VtkRenderWorker(QObject):
                     reflect_materials,
                     reflect_lights,
                     show_lights,
+                    show_axes,
                 ) = req
                 try:
                     if renderer is None:
@@ -678,6 +681,7 @@ class _VtkRenderWorker(QObject):
                         reflect_materials=reflect_materials,
                         reflect_lights=reflect_lights,
                         show_lights=show_lights,
+                        show_axes=show_axes,
                     )
                 except Exception as exc:
                     with self._cond:
@@ -804,6 +808,7 @@ class RenderController(QObject):
     reflectMaterialsChanged = Signal()
     reflectLightsChanged = Signal()
     showLightsChanged = Signal()
+    showAxesChanged = Signal()
 
     # Runtime / UI state signals
     isRenderingChanged = Signal()
@@ -896,6 +901,7 @@ class RenderController(QObject):
         self._reflect_materials = True
         self._reflect_lights = True
         self._show_lights = False
+        self._show_axes = True
         self._frame_count = 1
         self._current_frame = 0
         self._is_playing = False
@@ -1313,6 +1319,7 @@ class RenderController(QObject):
             reflect_materials=self._reflect_materials,
             reflect_lights=self._reflect_lights,
             show_lights=self._show_lights,
+            show_axes=self._show_axes,
         )
         self._settle_timer.stop()
         return req_id
@@ -2037,6 +2044,7 @@ class RenderController(QObject):
             "viewDirX": ("_view_dir_x", float, "viewDirXChanged", True, True),
             "viewDirY": ("_view_dir_y", float, "viewDirYChanged", True, True),
             "viewDirZ": ("_view_dir_z", float, "viewDirZChanged", True, True),
+            "showAxes": ("_show_axes", bool, "showAxesChanged", False, True),
             "width": ("_width", int, "widthChanged", True, True),
             "height": ("_height", int, "heightChanged", True, True),
             "samples": ("_samples", int, "samplesChanged", True, False),
@@ -2481,6 +2489,7 @@ class RenderController(QObject):
     reflectMaterials = Property(bool, lambda self: self._reflect_materials, lambda self, v: self._set_attr("_reflect_materials", bool(v), self.reflectMaterialsChanged, update_cli=False), notify=reflectMaterialsChanged)
     reflectLights = Property(bool, lambda self: self._reflect_lights, lambda self, v: self._set_attr("_reflect_lights", bool(v), self.reflectLightsChanged, update_cli=False), notify=reflectLightsChanged)
     showLights = Property(bool, lambda self: self._show_lights, lambda self, v: self._set_attr("_show_lights", bool(v), self.showLightsChanged, update_cli=False), notify=showLightsChanged)
+    showAxes = Property(bool, lambda self: self._show_axes, lambda self, v: self._set_attr("_show_axes", bool(v), self.showAxesChanged, update_cli=False), notify=showAxesChanged)
 
     vtkAvailable = Property(bool, lambda self: VTK_AVAILABLE, constant=True)
     previewMode = Property(str, lambda self: self._preview_mode, lambda self, v: self._set_preview_mode(v), notify=previewModeChanged)

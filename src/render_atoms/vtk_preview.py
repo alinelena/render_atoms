@@ -29,6 +29,7 @@ try:
     from vtkmodules.vtkCommonMath import vtkMatrix4x4
     from vtkmodules.vtkFiltersCore import vtkTubeFilter
     from vtkmodules.vtkFiltersSources import vtkSphereSource
+    from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
     from vtkmodules.vtkRenderingCore import (
         vtkActor,
         vtkGlyph3DMapper,
@@ -50,6 +51,7 @@ try:
 
     VTK_AVAILABLE = True
 except Exception:  # pragma: no cover
+    vtkAxesActor = None
     vtkEGLRenderWindow = None
     VTK_AVAILABLE = False
 
@@ -351,12 +353,47 @@ class VtkStructureRenderer:
             raise RuntimeError("VTK is not installed in this Python environment.")
 
         self._renderer = vtkRenderer()
+        self._renderer.SetLayer(0)
         self._renderer.SetUseDepthPeeling(False)
         self._renderer.AutomaticLightCreationOff()
 
         self._rw = _create_offscreen_render_window()
         self._rw.SetSize(640, 480)
+        self._rw.SetNumberOfLayers(2)
         self._rw.AddRenderer(self._renderer)
+
+        # Layer 1 corner orientation axes overlay
+        self._axes_renderer = vtkRenderer()
+        self._axes_renderer.SetLayer(1)
+        self._axes_renderer.InteractiveOff()
+        self._axes_renderer.SetPreserveColorBuffer(True)
+        self._axes_renderer.SetPreserveDepthBuffer(False)
+        self._axes_actor = vtkAxesActor()
+        self._axes_actor.SetShaftTypeToCylinder()
+        self._axes_actor.SetCylinderRadius(0.055)
+        self._axes_actor.SetConeRadius(0.28)
+        self._axes_actor.SetNormalizedShaftLength(0.78, 0.78, 0.78)
+        self._axes_actor.SetNormalizedTipLength(0.22, 0.22, 0.22)
+        self._axes_actor.SetTotalLength(1.0, 1.0, 1.0)
+        self._axes_actor.GetXAxisShaftProperty().SetColor(0.92, 0.26, 0.26)
+        self._axes_actor.GetXAxisTipProperty().SetColor(0.92, 0.26, 0.26)
+        self._axes_actor.GetYAxisShaftProperty().SetColor(0.18, 0.78, 0.36)
+        self._axes_actor.GetYAxisTipProperty().SetColor(0.18, 0.78, 0.36)
+        self._axes_actor.GetZAxisShaftProperty().SetColor(0.24, 0.54, 0.98)
+        self._axes_actor.GetZAxisTipProperty().SetColor(0.24, 0.54, 0.98)
+        for cap_actor in (
+            self._axes_actor.GetXAxisCaptionActor2D(),
+            self._axes_actor.GetYAxisCaptionActor2D(),
+            self._axes_actor.GetZAxisCaptionActor2D(),
+        ):
+            tprop = cap_actor.GetCaptionTextProperty()
+            tprop.BoldOn()
+            tprop.ItalicOff()
+            tprop.ShadowOn()
+            tprop.SetFontSize(14)
+        self._axes_renderer.AddActor(self._axes_actor)
+        self._rw.AddRenderer(self._axes_renderer)
+        self._axes_label_dark: Optional[bool] = None
 
         self._w2i = vtkWindowToImageFilter()
         self._w2i.SetInput(self._rw)
@@ -1062,6 +1099,70 @@ class VtkStructureRenderer:
             self._renderer.GradientBackgroundOff()
             self._renderer.SetBackground(0.95, 0.96, 0.98)
 
+    def _update_axes_indicator(
+        self,
+        rx_deg: float,
+        ry_deg: float,
+        rz_deg: float,
+        cam_up: np.ndarray,
+        cam_front: np.ndarray,
+        bg: dict[str, Any],
+        ren_w: int,
+        ren_h: int,
+        show_axes: bool = True,
+    ) -> None:
+        self._axes_actor.SetVisibility(bool(show_axes))
+        if not show_axes:
+            return
+
+        size_px = max(92, min(144, int(min(ren_w, ren_h) * 0.22)))
+        x0 = 10.0 / float(ren_w)
+        y0 = 30.0 / float(ren_h)
+        x1 = min(0.45, (10.0 + float(size_px)) / float(ren_w))
+        y1 = min(0.45, (30.0 + float(size_px)) / float(ren_h))
+        self._axes_renderer.SetViewport(x0, y0, x1, y1)
+
+        rot = rm._rotation_matrix_xyz(rx_deg, ry_deg, rz_deg)
+        mat = vtkMatrix4x4()
+        mat.Identity()
+        for r in range(3):
+            for c in range(3):
+                mat.SetElement(r, c, float(rot[r, c]))
+        self._axes_actor.SetUserMatrix(mat)
+
+        axes_cam = self._axes_renderer.GetActiveCamera()
+        axes_cam.ParallelProjectionOn()
+        axes_cam.SetFocalPoint(0.0, 0.0, 0.0)
+        pos = cam_front * 3.8
+        axes_cam.SetPosition(float(pos[0]), float(pos[1]), float(pos[2]))
+        axes_cam.SetViewUp(float(cam_up[0]), float(cam_up[1]), float(cam_up[2]))
+        axes_cam.SetParallelScale(1.42)
+        axes_cam.SetClippingRange(0.1, 20.0)
+
+        if bg["mode"] == "studio":
+            is_dark_bg = True
+        elif bg["mode"] == "solid" and bg.get("rgb"):
+            rb, gb, bb = bg["rgb"]
+            lum = (0.2126 * rb + 0.7152 * gb + 0.0722 * bb) / 255.0
+            is_dark_bg = lum < 0.45
+        else:
+            is_dark_bg = False
+
+        if self._axes_label_dark is not is_dark_bg:
+            txt_col = (0.95, 0.97, 1.0) if is_dark_bg else (0.08, 0.11, 0.17)
+            for cap_actor in (
+                self._axes_actor.GetXAxisCaptionActor2D(),
+                self._axes_actor.GetYAxisCaptionActor2D(),
+                self._axes_actor.GetZAxisCaptionActor2D(),
+            ):
+                tprop = cap_actor.GetCaptionTextProperty()
+                tprop.SetColor(*txt_col)
+                if is_dark_bg:
+                    tprop.ShadowOn()
+                else:
+                    tprop.ShadowOff()
+            self._axes_label_dark = is_dark_bg
+
     def render_qimage(
         self,
         cfg: rm.RenderConfig,
@@ -1072,6 +1173,7 @@ class VtkStructureRenderer:
         reflect_materials: bool = True,
         reflect_lights: bool = True,
         show_lights: bool = False,
+        show_axes: bool = True,
     ) -> tuple[QImage, str, int, int]:
         t0 = time.perf_counter()
 
@@ -1140,6 +1242,17 @@ class VtkStructureRenderer:
         )
         bg = rm._parse_bg_color(cfg.bg_color)
         self._apply_background(bg)
+        self._update_axes_indicator(
+            rx,
+            ry,
+            rz,
+            cam_up,
+            cam_front,
+            bg,
+            ren_w,
+            ren_h,
+            show_axes=show_axes,
+        )
 
         try:
             self._rw.Render()

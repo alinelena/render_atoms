@@ -909,6 +909,7 @@ ApplicationWindow {
         property int dWidth: 1920
         property int dHeight: 1080
         property int dSamples: 96
+        property bool dShowAxes: true
 
         function currentDraftMap() {
             return {
@@ -922,7 +923,8 @@ ApplicationWindow {
                 viewDirZ: dViewDirZ,
                 width: dWidth,
                 height: dHeight,
-                samples: dSamples
+                samples: dSamples,
+                showAxes: dShowAxes
             }
         }
 
@@ -938,6 +940,7 @@ ApplicationWindow {
             dWidth = ctrl.width
             dHeight = ctrl.height
             dSamples = ctrl.samples
+            dShowAxes = ctrl.showAxes
             origSnapshot = currentDraftMap()
             appliedInSession = false
             panelError = ""
@@ -1296,6 +1299,14 @@ ApplicationWindow {
                             onClicked: cameraWin.dSamples = 256
                         }
                         Item { Layout.fillWidth: true }
+                    }
+
+                    CheckBox {
+                        objectName: "showAxesChk"
+                        text: "Show 3D axes indicator in VTK preview"
+                        font.pixelSize: 11
+                        checked: cameraWin.dShowAxes
+                        onToggled: cameraWin.dShowAxes = checked
                     }
                 }
             }
@@ -2654,6 +2665,29 @@ ApplicationWindow {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
                             onClicked: ctrl.showLights = !ctrl.showLights
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "axesPill"
+                        implicitHeight: 24
+                        implicitWidth: axesPillLbl.implicitWidth + 12
+                        radius: 4
+                        color: ctrl.showAxes ? win.t.accentSoftBg : win.t.subtleBg
+                        border.color: ctrl.showAxes ? win.t.accentSoftBorder : win.t.border
+                        border.width: win.t.borderWidth
+                        Label {
+                            id: axesPillLbl
+                            anchors.centerIn: parent
+                            text: "Axes"
+                            font.pixelSize: 10
+                            font.weight: Font.Medium
+                            color: ctrl.showAxes ? win.t.accentSoftText : win.t.textMuted
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: ctrl.showAxes = !ctrl.showAxes
                         }
                     }
                 }
