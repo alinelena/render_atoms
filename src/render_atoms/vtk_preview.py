@@ -61,14 +61,14 @@ def _create_offscreen_render_window():
             egl_rw = vtkEGLRenderWindow()
             if egl_rw.GetNumberOfDevices() > 0:
                 egl_rw.SetOffScreenRendering(True)
-                egl_rw.SetMultiSamples(0)
+                egl_rw.SetMultiSamples(2)
                 return egl_rw
             egl_rw.Finalize()
         except Exception:
             pass
     rw = vtkRenderWindow()
     rw.SetOffScreenRendering(True)
-    rw.SetMultiSamples(0)
+    rw.SetMultiSamples(2)
     return rw
 
 
@@ -121,9 +121,9 @@ def _apply_pbr_material(prop, srgb_rgb: tuple[float, float, float], style: dict[
     prop.SetInterpolationToPBR()
     prop.SetColor(*srgb_rgb)
     prop.SetMetallic(max(0.0, min(1.0, float(style.get("metallic", 0.0)))))
-    prop.SetRoughness(max(0.04, min(1.0, float(style.get("roughness", 0.12)))))
+    prop.SetRoughness(max(0.10, min(1.0, float(style.get("roughness", 0.12)))))
     prop.SetCoatStrength(max(0.0, min(1.0, float(style.get("coat_weight", 0.0)))))
-    prop.SetCoatRoughness(max(0.02, min(1.0, float(style.get("coat_roughness", 0.04)))))
+    prop.SetCoatRoughness(max(0.08, min(1.0, float(style.get("coat_roughness", 0.08)))))
     if preset.strip().lower() == "glass" or style.get("shader") == "glass":
         prop.SetOpacity(0.58)
     else:
@@ -646,7 +646,9 @@ class VtkStructureRenderer:
         cam.SetPosition(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
         cam.SetFocalPoint(0.0, 0.0, 0.0)
         cam.SetViewUp(float(cam_up[0]), float(cam_up[1]), float(cam_up[2]))
-        cam.SetClippingRange(max(0.01, bbox_radius * 0.005), max(500.0, bbox_radius * 20.0))
+        near_clip = max(0.1, distance - bbox_radius * 2.5)
+        far_clip = max(near_clip + 10.0, distance + bbox_radius * 2.5)
+        cam.SetClippingRange(near_clip, far_clip)
 
         if projection == "orthographic":
             cam.ParallelProjectionOn()
@@ -859,20 +861,32 @@ class VtkStructureRenderer:
         cfg: rm.RenderConfig,
         frame_index: int = 0,
         max_dim: int = 720,
-        use_fxaa: bool = True,
+        viewport_size: Optional[tuple[int, int]] = None,
+        use_fxaa: bool = False,
         reflect_materials: bool = True,
         reflect_lights: bool = True,
         show_lights: bool = False,
     ) -> tuple[QImage, str, int, int]:
         t0 = time.perf_counter()
 
-        aspect = float(cfg.width) / float(cfg.height) if cfg.height else 1.0
-        if aspect >= 1.0:
-            ren_w = int(max_dim)
-            ren_h = max(120, int(round(max_dim / aspect)))
+        if viewport_size is not None and viewport_size[0] >= 64 and viewport_size[1] >= 64:
+            vp_w, vp_h = int(viewport_size[0]), int(viewport_size[1])
+            aspect = float(vp_w) / float(vp_h)
+            target_max = max(120, min(int(max_dim), max(vp_w, vp_h)))
+            if aspect >= 1.0:
+                ren_w = target_max
+                ren_h = max(120, int(round(target_max / aspect)))
+            else:
+                ren_h = target_max
+                ren_w = max(120, int(round(target_max * aspect)))
         else:
-            ren_h = int(max_dim)
-            ren_w = max(120, int(round(max_dim * aspect)))
+            aspect = float(cfg.width) / float(cfg.height) if cfg.height else 1.0
+            if aspect >= 1.0:
+                ren_w = int(max_dim)
+                ren_h = max(120, int(round(max_dim / aspect)))
+            else:
+                ren_h = int(max_dim)
+                ren_w = max(120, int(round(max_dim * aspect)))
 
         if (ren_w, ren_h) != self._active_size:
             self._rw.SetSize(ren_w, ren_h)

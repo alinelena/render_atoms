@@ -494,6 +494,9 @@ def _print_presets() -> None:
     print("\nRepresentations (--representation / --style / --rep):")
     for name in REPRESENTATION_STYLES:
         print(f"  {name:<11} {REPRESENTATION_DESCRIPTIONS[name]}")
+    print("\nScene presets (--preset / --scene):")
+    for name in SCENE_PRESETS:
+        print(f"  {name:<15} {SCENE_PRESET_DESCRIPTIONS[name]}")
     print("\nLighting presets (--light-preset / --lighting):")
     for name, desc in LIGHT_PRESET_DESCRIPTIONS.items():
         print(f"  {name:<10} {desc}")
@@ -1229,22 +1232,29 @@ def _resolve_projection(value: str) -> str:
 
 
 LIGHT_PRESET_DESCRIPTIONS: dict[str, str] = {
-    "studio": "Balanced 4-light softbox rig (default)",
+    "screen": "Crisp high-contrast 4-light rig for screens and slides (default; aliases: display, slide)",
+    "publication": "Clean even high-key lighting without hard shadows for papers (aliases: paper, journal, print)",
+    "studio": "Balanced 4-light softbox rig",
     "soft": "Low-contrast diffused lightbox with generous fill (aliases: diffuse, even)",
     "dramatic": "High-contrast cover-art rig with sharp key and strong rim (aliases: rim, contrast)",
-    "bright": "High-key publication lighting with soft even illumination (aliases: flat, publication)",
+    "bright": "High-key bright lighting with soft even illumination (alias: flat)",
     "overhead": "Strong top-down showcase lighting (alias: top)",
     "vesta": "Front camera-side headlamp illumination (aliases: headlamp, front)",
     "none": "No area lights; procedural reflection environment only (aliases: env, ambient)",
 }
 
 LIGHT_PRESET_ALIASES: dict[str, str] = {
+    "display": "screen",
+    "slide": "screen",
+    "slides": "screen",
+    "paper": "publication",
+    "journal": "publication",
+    "print": "publication",
     "diffuse": "soft",
     "even": "soft",
     "rim": "dramatic",
     "contrast": "dramatic",
     "flat": "bright",
-    "publication": "bright",
     "top": "overhead",
     "headlamp": "vesta",
     "front": "vesta",
@@ -1253,6 +1263,24 @@ LIGHT_PRESET_ALIASES: dict[str, str] = {
 }
 
 LIGHT_PRESETS: dict[str, dict[str, Any]] = {
+    "screen": {
+        "env_strength": 1.25,
+        "lights": [
+            {"slot": "key", "name": "Key_Softbox", "type": "area", "space": "camera", "location": (2.1, 1.7, 2.1), "target": (0.0, 0.0, 0.0), "intensity": 5.6, "color": (1.0, 0.96, 0.90), "size": 1.2, "size_y": 1.0, "shadows": True},
+            {"slot": "fill", "name": "Fill_Softbox", "type": "area", "space": "camera", "location": (-2.2, -0.3, 1.6), "target": (0.0, 0.0, 0.0), "intensity": 1.9, "color": (0.70, 0.85, 1.0), "size": 1.8, "size_y": 1.4, "shadows": True},
+            {"slot": "rim", "name": "Rim_Strip", "type": "area", "space": "camera", "location": (-1.5, 2.0, -2.1), "target": (0.0, 0.0, 0.0), "intensity": 5.5, "color": (0.95, 0.98, 1.0), "size": 2.0, "size_y": 0.5, "shadows": True},
+            {"slot": "top", "name": "Top_Softbox", "type": "area", "space": "camera", "location": (0.0, 2.8, 0.6), "target": (0.0, 0.0, 0.0), "intensity": 2.4, "color": (0.94, 0.97, 1.0), "size": 1.6, "size_y": 1.6, "shadows": True},
+        ],
+    },
+    "publication": {
+        "env_strength": 1.55,
+        "lights": [
+            {"slot": "key", "name": "Key_Softbox", "type": "area", "space": "camera", "location": (1.7, 1.5, 2.6), "target": (0.0, 0.0, 0.0), "intensity": 5.0, "color": (1.0, 1.0, 1.0), "size": 2.8, "size_y": 2.4, "shadows": False},
+            {"slot": "fill", "name": "Fill_Softbox", "type": "area", "space": "camera", "location": (-1.9, -0.1, 2.4), "target": (0.0, 0.0, 0.0), "intensity": 3.8, "color": (0.96, 0.98, 1.0), "size": 2.8, "size_y": 2.4, "shadows": False},
+            {"slot": "rim", "name": "Rim_Strip", "type": "area", "space": "camera", "location": (-1.1, 2.0, -2.2), "target": (0.0, 0.0, 0.0), "intensity": 3.6, "color": (1.0, 1.0, 1.0), "size": 2.6, "size_y": 1.4, "shadows": False},
+            {"slot": "top", "name": "Top_Softbox", "type": "area", "space": "camera", "location": (0.0, 2.9, 0.8), "target": (0.0, 0.0, 0.0), "intensity": 3.2, "color": (1.0, 1.0, 1.0), "size": 2.8, "size_y": 2.8, "shadows": False},
+        ],
+    },
     "studio": {
         "env_strength": 1.15,
         "lights": [
@@ -1322,6 +1350,172 @@ def _resolve_light_preset(name: str) -> str:
         return LIGHT_PRESET_ALIASES[key]
     all_names = list(LIGHT_PRESETS) + sorted(LIGHT_PRESET_ALIASES)
     raise ValueError(f"Unknown light preset {name!r}. Choose from: {', '.join(all_names)}.")
+
+
+SCENE_PRESET_DESCRIPTIONS: dict[str, str] = {
+    "screen": "1080p perspective studio showcase for screens/slides (default; aliases: display, slide)",
+    "screen-4k": "4K UHD (3840×2160, 128 spp) perspective studio showcase (aliases: 4k, uhd)",
+    "publication": "2400×2400 orthographic white-bg VESTA satin figure for papers (aliases: pub, paper, journal, print)",
+    "publication-4k": "4K (3840×2160, 192 spp) orthographic white-bg publication figure (aliases: pub-4k, print-4k)",
+    "cover": "4K dramatic cover-art perspective render with strong rim light (aliases: cover-4k, dramatic)",
+    "minimal": "Clean pastel matte orthographic render on white (alias: clean)",
+}
+
+SCENE_PRESET_ALIASES: dict[str, str] = {
+    "4k": "screen-4k",
+    "uhd": "screen-4k",
+    "display": "screen",
+    "slide": "screen",
+    "slides": "screen",
+    "pub": "publication",
+    "paper": "publication",
+    "journal": "publication",
+    "print": "publication",
+    "pub-4k": "publication-4k",
+    "print-4k": "publication-4k",
+    "cover-4k": "cover",
+    "dramatic": "cover",
+    "clean": "minimal",
+}
+
+SCENE_PRESETS: dict[str, dict[str, Any]] = {
+    "screen": {
+        "representation": "ball+stick",
+        "color_scheme": "studio",
+        "material": "shiny",
+        "bg_color": "studio",
+        "projection": "perspective",
+        "rx": 18.0,
+        "ry": -28.0,
+        "rz": 0.0,
+        "view_dir": (0.0, 0.0, 1.0),
+        "light_preset": "screen",
+        "light_energy": 1.05,
+        "light_azimuth": 0.0,
+        "light_elevation": 0.0,
+        "light_size": 1.0,
+        "exposure": -0.15,
+        "shadows": True,
+        "width": 1920,
+        "height": 1080,
+        "samples": 96,
+    },
+    "screen-4k": {
+        "representation": "ball+stick",
+        "color_scheme": "studio",
+        "material": "shiny",
+        "bg_color": "studio",
+        "projection": "perspective",
+        "rx": 18.0,
+        "ry": -28.0,
+        "rz": 0.0,
+        "view_dir": (0.0, 0.0, 1.0),
+        "light_preset": "screen",
+        "light_energy": 1.05,
+        "light_azimuth": 0.0,
+        "light_elevation": 0.0,
+        "light_size": 1.0,
+        "exposure": -0.15,
+        "shadows": True,
+        "width": 3840,
+        "height": 2160,
+        "samples": 128,
+    },
+    "publication": {
+        "representation": "ball+stick",
+        "color_scheme": "vesta",
+        "material": "satin",
+        "bg_color": "white",
+        "projection": "orthographic",
+        "rx": 12.0,
+        "ry": -22.0,
+        "rz": 0.0,
+        "view_dir": (0.0, 0.0, 1.0),
+        "light_preset": "publication",
+        "light_energy": 1.0,
+        "light_azimuth": 0.0,
+        "light_elevation": 0.0,
+        "light_size": 1.2,
+        "exposure": -0.10,
+        "shadows": False,
+        "width": 2400,
+        "height": 2400,
+        "samples": 128,
+    },
+    "publication-4k": {
+        "representation": "ball+stick",
+        "color_scheme": "vesta",
+        "material": "satin",
+        "bg_color": "white",
+        "projection": "orthographic",
+        "rx": 12.0,
+        "ry": -22.0,
+        "rz": 0.0,
+        "view_dir": (0.0, 0.0, 1.0),
+        "light_preset": "publication",
+        "light_energy": 1.0,
+        "light_azimuth": 0.0,
+        "light_elevation": 0.0,
+        "light_size": 1.2,
+        "exposure": -0.10,
+        "shadows": False,
+        "width": 3840,
+        "height": 2160,
+        "samples": 192,
+    },
+    "cover": {
+        "representation": "ball+stick",
+        "color_scheme": "studio",
+        "material": "shiny",
+        "bg_color": "studio",
+        "projection": "perspective",
+        "rx": 22.0,
+        "ry": -32.0,
+        "rz": 0.0,
+        "view_dir": (0.0, 0.0, 1.0),
+        "light_preset": "dramatic",
+        "light_energy": 1.1,
+        "light_azimuth": 15.0,
+        "light_elevation": 5.0,
+        "light_size": 0.9,
+        "exposure": -0.20,
+        "shadows": True,
+        "width": 3840,
+        "height": 2160,
+        "samples": 192,
+    },
+    "minimal": {
+        "representation": "ball+stick",
+        "color_scheme": "pastel",
+        "material": "matte",
+        "bg_color": "white",
+        "projection": "orthographic",
+        "rx": 0.0,
+        "ry": 0.0,
+        "rz": 0.0,
+        "view_dir": (0.0, 0.0, 1.0),
+        "light_preset": "soft",
+        "light_energy": 1.0,
+        "light_azimuth": 0.0,
+        "light_elevation": 0.0,
+        "light_size": 1.2,
+        "exposure": -0.15,
+        "shadows": False,
+        "width": 1920,
+        "height": 1080,
+        "samples": 64,
+    },
+}
+
+
+def _resolve_scene_preset(name: str) -> str:
+    key = name.strip().lower()
+    if key in SCENE_PRESETS:
+        return key
+    if key in SCENE_PRESET_ALIASES:
+        return SCENE_PRESET_ALIASES[key]
+    all_names = list(SCENE_PRESETS) + sorted(SCENE_PRESET_ALIASES)
+    raise ValueError(f"Unknown scene preset {name!r}. Choose from: {', '.join(all_names)}.")
 
 
 def _color_str_to_linear_rgb(color_str: str) -> tuple[float, float, float]:
@@ -1469,16 +1663,16 @@ if typer is not None and ConfigDict is not None:
         material: str = "shiny"
         representation: str = "ball+stick"
         atom_color: dict[str, str] = Field(default_factory=dict)
-        bg_color: str = "white"
+        bg_color: str = "studio"
         rotate: tuple[float, float, float] = (0.0, 0.0, 0.0)
-        rx: float = 0.0
-        ry: float = 0.0
+        rx: float = 18.0
+        ry: float = -28.0
         rz: float = 0.0
         view_dir: tuple[float, float, float] = (0.0, 0.0, 1.0)
-        projection: Literal["perspective", "orthographic"] = "orthographic"
+        projection: Literal["perspective", "orthographic"] = "perspective"
         zoom: float = Field(default=1.0, gt=0.0, le=20.0)
-        light_preset: str = "studio"
-        light_energy: float = Field(default=1.0, ge=0.0)
+        light_preset: str = "screen"
+        light_energy: float = Field(default=1.05, ge=0.0)
         light_azimuth: float = 0.0
         light_elevation: float = 0.0
         light_size: float = Field(default=1.0, gt=0.0)
@@ -1495,13 +1689,13 @@ if typer is not None and ConfigDict is not None:
         rim_pos: Optional[tuple[float, float, float]] = None
         top_pos: Optional[tuple[float, float, float]] = None
         env_strength: Optional[float] = Field(default=None, ge=0.0)
-        exposure: float = -0.25
+        exposure: float = -0.15
         shadows: bool = True
         lights: list[LightConfig] = Field(default_factory=list)
         unit_cell: bool = True
-        width: int = Field(default=1440, gt=0)
-        height: int = Field(default=1440, gt=0)
-        samples: int = Field(default=64, gt=0)
+        width: int = Field(default=1920, gt=0)
+        height: int = Field(default=1080, gt=0)
+        samples: int = Field(default=96, gt=0)
         blender: Optional[str] = None
         ffmpeg: Optional[str] = None
         export_only: str = ""
@@ -2979,8 +3173,12 @@ if typer is not None:
         ] = None,
         list_presets: Annotated[
             bool,
-            typer.Option("--list-presets", help="Print available colour schemes and material presets and exit."),
+            typer.Option("--list-presets", help="Print available colour schemes, materials, representations, scenes, and light presets and exit."),
         ] = False,
+        preset: Annotated[
+            Optional[str],
+            typer.Option("--preset", "--scene", help="Apply a full scene preset (style + camera + lighting + resolution/samples): screen (default), screen-4k, publication, publication-4k, cover, minimal."),
+        ] = None,
         bg_color: Annotated[
             Optional[str],
             typer.Option("--bg-color", "--background", help="Background colour: 'white', 'black', 'studio'/'dark', 'transparent', named colour, '#RRGGBB', or 'r,g,b'."),
@@ -3125,6 +3323,10 @@ if typer is not None:
             bool,
             typer.Option("--gui", help="Launch the Qt 6 / QML GUI with current options preloaded."),
         ] = False,
+        ui_theme: Annotated[
+            Optional[str],
+            typer.Option("--ui-theme", help="GUI color theme: light, dark, high-contrast-light, high-contrast-dark, deuteranopia, protanopia, tritanopia, achromatopsia."),
+        ] = None,
     ) -> None:
         if list_presets:
             _print_presets()
@@ -3133,7 +3335,11 @@ if typer is not None:
         try:
             merged: dict[str, Any] = load_config_file(config) if config is not None else {}
 
-            # Merge non-None CLI options on top of config-file values
+            if preset is not None:
+                preset_key = _resolve_scene_preset(preset)
+                merged.update(SCENE_PRESETS[preset_key])
+
+            # Merge non-None CLI options on top of config-file and preset values
             cli_overrides: dict[str, Any] = {
                 "input_file": input_file,
                 "output": output,
@@ -3206,7 +3412,7 @@ if typer is not None:
             if gui:
                 from render_atoms.gui import launch_gui
 
-                raise typer.Exit(code=launch_gui(initial_config=cfg))
+                raise typer.Exit(code=launch_gui(initial_config=cfg, ui_theme=ui_theme))
 
             run_stage1(cfg)
         except ValidationError as exc:

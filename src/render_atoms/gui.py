@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import sys
 import tempfile
 import threading
@@ -23,7 +24,7 @@ import numpy as np
 
 try:
     from PySide6.QtCore import Property, QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, Slot
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtGui import QColor, QGuiApplication, QPalette
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuickControls2 import QQuickStyle
 except ImportError as exc:  # pragma: no cover
@@ -103,9 +104,9 @@ def _decompose_xyz_deg(rot_mat: np.ndarray) -> tuple[float, float, float]:
         rz = 0.0
         rx = math.atan2(-float(rot_mat[1, 2]), float(rot_mat[1, 1]))
     return (
-        round(math.degrees(rx), 1),
-        round(math.degrees(ry), 1),
-        round(math.degrees(rz), 1),
+        math.degrees(rx),
+        math.degrees(ry),
+        math.degrees(rz),
     )
 
 
@@ -147,6 +148,402 @@ def _camera_basis(view_dir: tuple[float, float, float]) -> tuple[np.ndarray, np.
     return cam_right, cam_up, cam_front
 
 
+UI_THEMES: dict[str, dict[str, Any]] = {
+    "light": {
+        "label": "Light",
+        "isDark": False,
+        "borderWidth": 1,
+        "windowBg": "#f8fafc",
+        "surfaceBg": "#ffffff",
+        "inputBg": "#ffffff",
+        "subtleBg": "#f1f5f9",
+        "hoverBg": "#e2e8f0",
+        "pressedBg": "#cbd5e1",
+        "border": "#cbd5e1",
+        "divider": "#e2e8f0",
+        "textPrimary": "#0f172a",
+        "textSecondary": "#334155",
+        "textMuted": "#475569",
+        "placeholderText": "#64748b",
+        "accent": "#2563eb",
+        "accentHover": "#1e40af",
+        "accentPressed": "#1d4ed8",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#dbeafe",
+        "accentSoftBorder": "#60a5fa",
+        "accentSoftText": "#1e40af",
+        "warn": "#b45309",
+        "warnHover": "#92400e",
+        "warnPressed": "#78350f",
+        "onWarn": "#ffffff",
+        "warnSoftBg": "#fef3c7",
+        "warnSoftBorder": "#f59e0b",
+        "warnSoftText": "#92400e",
+        "danger": "#dc2626",
+        "dangerHover": "#b91c1c",
+        "dangerPressed": "#991b1b",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#fef2f2",
+        "dangerSoftBorder": "#fecaca",
+        "dangerSoftText": "#b91c1c",
+        "pillBg": "#d9ffffff",
+        "pillStrongBg": "#e6ffffff",
+        "busyBackdrop": "#ccffffff",
+    },
+    "dark": {
+        "label": "Dark",
+        "isDark": True,
+        "borderWidth": 1,
+        "windowBg": "#0f172a",
+        "surfaceBg": "#1e293b",
+        "inputBg": "#0f172a",
+        "subtleBg": "#273449",
+        "hoverBg": "#334155",
+        "pressedBg": "#475569",
+        "border": "#475569",
+        "divider": "#334155",
+        "textPrimary": "#f8fafc",
+        "textSecondary": "#e2e8f0",
+        "textMuted": "#cbd5e1",
+        "placeholderText": "#94a3b8",
+        "accent": "#2563eb",
+        "accentHover": "#1d4ed8",
+        "accentPressed": "#1e40af",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#172554",
+        "accentSoftBorder": "#60a5fa",
+        "accentSoftText": "#93c5fd",
+        "warn": "#f59e0b",
+        "warnHover": "#d97706",
+        "warnPressed": "#b45309",
+        "onWarn": "#0f172a",
+        "warnSoftBg": "#451a03",
+        "warnSoftBorder": "#f59e0b",
+        "warnSoftText": "#fcd34d",
+        "danger": "#dc2626",
+        "dangerHover": "#b91c1c",
+        "dangerPressed": "#991b1b",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#450a0a",
+        "dangerSoftBorder": "#f87171",
+        "dangerSoftText": "#fca5a5",
+        "pillBg": "#d91e293b",
+        "pillStrongBg": "#eb1e293b",
+        "busyBackdrop": "#cc0f172a",
+    },
+    "high-contrast-light": {
+        "label": "High Contrast (Light)",
+        "isDark": False,
+        "borderWidth": 2,
+        "windowBg": "#ffffff",
+        "surfaceBg": "#ffffff",
+        "inputBg": "#ffffff",
+        "subtleBg": "#e8e8e8",
+        "hoverBg": "#d4d4d4",
+        "pressedBg": "#bdbdbd",
+        "border": "#000000",
+        "divider": "#000000",
+        "textPrimary": "#000000",
+        "textSecondary": "#000000",
+        "textMuted": "#1a1a1a",
+        "placeholderText": "#333333",
+        "accent": "#002d8a",
+        "accentHover": "#001f66",
+        "accentPressed": "#001544",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#d6e4ff",
+        "accentSoftBorder": "#002d8a",
+        "accentSoftText": "#001f66",
+        "warn": "#663300",
+        "warnHover": "#4d2600",
+        "warnPressed": "#331900",
+        "onWarn": "#ffffff",
+        "warnSoftBg": "#ffe8b3",
+        "warnSoftBorder": "#663300",
+        "warnSoftText": "#4a2500",
+        "danger": "#8c0000",
+        "dangerHover": "#660000",
+        "dangerPressed": "#440000",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#ffd9d9",
+        "dangerSoftBorder": "#8c0000",
+        "dangerSoftText": "#660000",
+        "pillBg": "#f2ffffff",
+        "pillStrongBg": "#ffffffff",
+        "busyBackdrop": "#e6ffffff",
+    },
+    "high-contrast-dark": {
+        "label": "High Contrast (Dark)",
+        "isDark": True,
+        "borderWidth": 2,
+        "windowBg": "#000000",
+        "surfaceBg": "#000000",
+        "inputBg": "#000000",
+        "subtleBg": "#1a1a1a",
+        "hoverBg": "#303030",
+        "pressedBg": "#474747",
+        "border": "#ffffff",
+        "divider": "#ffffff",
+        "textPrimary": "#ffffff",
+        "textSecondary": "#ffffff",
+        "textMuted": "#e6e6e6",
+        "placeholderText": "#cccccc",
+        "accent": "#ffd60a",
+        "accentHover": "#ffea70",
+        "accentPressed": "#cca800",
+        "onAccent": "#000000",
+        "accentSoftBg": "#332900",
+        "accentSoftBorder": "#ffd60a",
+        "accentSoftText": "#ffe566",
+        "warn": "#5ce1ff",
+        "warnHover": "#99efff",
+        "warnPressed": "#24c8ee",
+        "onWarn": "#000000",
+        "warnSoftBg": "#002b36",
+        "warnSoftBorder": "#5ce1ff",
+        "warnSoftText": "#99efff",
+        "danger": "#ff8585",
+        "dangerHover": "#ffb3b3",
+        "dangerPressed": "#e05e5e",
+        "onDanger": "#000000",
+        "dangerSoftBg": "#3b0a0a",
+        "dangerSoftBorder": "#ff8585",
+        "dangerSoftText": "#ffb3b3",
+        "pillBg": "#f2000000",
+        "pillStrongBg": "#ff000000",
+        "busyBackdrop": "#e6000000",
+    },
+    "deuteranopia": {
+        "label": "Deuteranopia (Green-Blind)",
+        "isDark": False,
+        "borderWidth": 1,
+        "windowBg": "#f7f9fc",
+        "surfaceBg": "#ffffff",
+        "inputBg": "#ffffff",
+        "subtleBg": "#eaf0f6",
+        "hoverBg": "#d8e3ee",
+        "pressedBg": "#c2d2e3",
+        "border": "#9eb2c7",
+        "divider": "#d3dde8",
+        "textPrimary": "#0f172a",
+        "textSecondary": "#253347",
+        "textMuted": "#3f4f63",
+        "placeholderText": "#55687d",
+        "accent": "#005a94",
+        "accentHover": "#004673",
+        "accentPressed": "#003558",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#d6ecfa",
+        "accentSoftBorder": "#005a94",
+        "accentSoftText": "#003d66",
+        "warn": "#9a5b00",
+        "warnHover": "#7a4800",
+        "warnPressed": "#5e3700",
+        "onWarn": "#ffffff",
+        "warnSoftBg": "#fff0cc",
+        "warnSoftBorder": "#c47900",
+        "warnSoftText": "#6b3e00",
+        "danger": "#9c3200",
+        "dangerHover": "#7d2800",
+        "dangerPressed": "#611f00",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#ffe4d6",
+        "dangerSoftBorder": "#c8460a",
+        "dangerSoftText": "#702300",
+        "pillBg": "#d9ffffff",
+        "pillStrongBg": "#e6ffffff",
+        "busyBackdrop": "#ccf7f9fc",
+    },
+    "protanopia": {
+        "label": "Protanopia (Red-Blind)",
+        "isDark": False,
+        "borderWidth": 1,
+        "windowBg": "#f7f9fc",
+        "surfaceBg": "#ffffff",
+        "inputBg": "#ffffff",
+        "subtleBg": "#eaedf7",
+        "hoverBg": "#d6ddf0",
+        "pressedBg": "#bcc8e6",
+        "border": "#9aa8c7",
+        "divider": "#d2d9ec",
+        "textPrimary": "#0f172a",
+        "textSecondary": "#27314a",
+        "textMuted": "#434f69",
+        "placeholderText": "#5a6680",
+        "accent": "#1d4ed8",
+        "accentHover": "#1e40af",
+        "accentPressed": "#1e3a8a",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#dbeafe",
+        "accentSoftBorder": "#1d4ed8",
+        "accentSoftText": "#1e3a8a",
+        "warn": "#8a5200",
+        "warnHover": "#6e4100",
+        "warnPressed": "#543200",
+        "onWarn": "#ffffff",
+        "warnSoftBg": "#fef0c7",
+        "warnSoftBorder": "#b57400",
+        "warnSoftText": "#613900",
+        "danger": "#6b21a8",
+        "dangerHover": "#581c87",
+        "dangerPressed": "#4c1d95",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#f3e8ff",
+        "dangerSoftBorder": "#7e22ce",
+        "dangerSoftText": "#4c1d95",
+        "pillBg": "#d9ffffff",
+        "pillStrongBg": "#e6ffffff",
+        "busyBackdrop": "#ccf7f9fc",
+    },
+    "tritanopia": {
+        "label": "Tritanopia (Blue-Yellow)",
+        "isDark": False,
+        "borderWidth": 1,
+        "windowBg": "#f8faf9",
+        "surfaceBg": "#ffffff",
+        "inputBg": "#ffffff",
+        "subtleBg": "#eaf2f1",
+        "hoverBg": "#d5e5e3",
+        "pressedBg": "#bcd4d1",
+        "border": "#95b2ae",
+        "divider": "#cfe0de",
+        "textPrimary": "#0f1c1c",
+        "textSecondary": "#243b3b",
+        "textMuted": "#3d5555",
+        "placeholderText": "#526b6b",
+        "accent": "#0f6b63",
+        "accentHover": "#0b544e",
+        "accentPressed": "#08403b",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#d3f0ed",
+        "accentSoftBorder": "#0f6b63",
+        "accentSoftText": "#094a44",
+        "warn": "#9d174d",
+        "warnHover": "#831843",
+        "warnPressed": "#6b1235",
+        "onWarn": "#ffffff",
+        "warnSoftBg": "#fce7f3",
+        "warnSoftBorder": "#be185d",
+        "warnSoftText": "#751039",
+        "danger": "#b91c1c",
+        "dangerHover": "#991b1b",
+        "dangerPressed": "#7f1d1d",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#fee2e2",
+        "dangerSoftBorder": "#dc2626",
+        "dangerSoftText": "#7f1d1d",
+        "pillBg": "#d9ffffff",
+        "pillStrongBg": "#e6ffffff",
+        "busyBackdrop": "#ccf8faf9",
+    },
+    "achromatopsia": {
+        "label": "Achromatopsia (Monochrome)",
+        "isDark": False,
+        "borderWidth": 2,
+        "windowBg": "#f5f5f5",
+        "surfaceBg": "#ffffff",
+        "inputBg": "#ffffff",
+        "subtleBg": "#e0e0e0",
+        "hoverBg": "#cccccc",
+        "pressedBg": "#b3b3b3",
+        "border": "#262626",
+        "divider": "#525252",
+        "textPrimary": "#000000",
+        "textSecondary": "#171717",
+        "textMuted": "#333333",
+        "placeholderText": "#4d4d4d",
+        "accent": "#171717",
+        "accentHover": "#333333",
+        "accentPressed": "#000000",
+        "onAccent": "#ffffff",
+        "accentSoftBg": "#d4d4d4",
+        "accentSoftBorder": "#171717",
+        "accentSoftText": "#000000",
+        "warn": "#4a4a4a",
+        "warnHover": "#333333",
+        "warnPressed": "#1f1f1f",
+        "onWarn": "#ffffff",
+        "warnSoftBg": "#e5e5e5",
+        "warnSoftBorder": "#4a4a4a",
+        "warnSoftText": "#171717",
+        "danger": "#000000",
+        "dangerHover": "#262626",
+        "dangerPressed": "#000000",
+        "onDanger": "#ffffff",
+        "dangerSoftBg": "#d9d9d9",
+        "dangerSoftBorder": "#000000",
+        "dangerSoftText": "#000000",
+        "pillBg": "#f2ffffff",
+        "pillStrongBg": "#ffffffff",
+        "busyBackdrop": "#e6f5f5f5",
+    },
+}
+
+UI_THEME_ALIASES: dict[str, str] = {
+    "default": "light",
+    "hc-light": "high-contrast-light",
+    "high_contrast_light": "high-contrast-light",
+    "hc": "high-contrast-dark",
+    "high-contrast": "high-contrast-dark",
+    "hc-dark": "high-contrast-dark",
+    "high_contrast_dark": "high-contrast-dark",
+    "deutan": "deuteranopia",
+    "green-blind": "deuteranopia",
+    "protan": "protanopia",
+    "red-blind": "protanopia",
+    "tritan": "tritanopia",
+    "blue-yellow": "tritanopia",
+    "mono": "achromatopsia",
+    "monochrome": "achromatopsia",
+    "grayscale": "achromatopsia",
+    "greyscale": "achromatopsia",
+}
+
+
+def _resolve_ui_theme(name: str) -> str:
+    key = str(name).strip().lower()
+    if key in UI_THEMES:
+        return key
+    if key in UI_THEME_ALIASES:
+        return UI_THEME_ALIASES[key]
+    all_names = list(UI_THEMES) + sorted(UI_THEME_ALIASES)
+    raise ValueError(f"Unknown GUI theme {name!r}. Choose from: {', '.join(all_names)}.")
+
+
+def _build_qt_palette(theme: dict[str, Any]) -> QPalette:
+    pal = QPalette()
+    roles = (
+        (QPalette.ColorRole.Window, theme["windowBg"]),
+        (QPalette.ColorRole.WindowText, theme["textPrimary"]),
+        (QPalette.ColorRole.Base, theme["inputBg"]),
+        (QPalette.ColorRole.AlternateBase, theme["subtleBg"]),
+        (QPalette.ColorRole.ToolTipBase, theme["surfaceBg"]),
+        (QPalette.ColorRole.ToolTipText, theme["textPrimary"]),
+        (QPalette.ColorRole.Text, theme["textPrimary"]),
+        (QPalette.ColorRole.Button, theme["subtleBg"]),
+        (QPalette.ColorRole.ButtonText, theme["textPrimary"]),
+        (QPalette.ColorRole.BrightText, theme["onAccent"]),
+        (QPalette.ColorRole.Highlight, theme["accent"]),
+        (QPalette.ColorRole.HighlightedText, theme["onAccent"]),
+        (QPalette.ColorRole.PlaceholderText, theme["placeholderText"]),
+        (QPalette.ColorRole.Mid, theme["border"]),
+        (QPalette.ColorRole.Dark, theme["divider"]),
+        (QPalette.ColorRole.Light, theme["surfaceBg"]),
+    )
+    for role, hex_col in roles:
+        col = QColor(hex_col)
+        pal.setColor(QPalette.ColorGroup.Active, role, col)
+        pal.setColor(QPalette.ColorGroup.Inactive, role, col)
+        pal.setColor(QPalette.ColorGroup.Disabled, role, col)
+    return pal
+
+
+def _apply_qt_theme_palette(theme_name: str) -> None:
+    app = QGuiApplication.instance()
+    if app is not None:
+        app.setPalette(_build_qt_palette(UI_THEMES[theme_name]))
+
+
 class _VtkRenderWorker(QObject):
     """Runs VTK offscreen rendering on a dedicated thread with 1-slot coalescing."""
 
@@ -166,6 +563,7 @@ class _VtkRenderWorker(QObject):
         cfg: rm.RenderConfig,
         frame_index: int,
         max_dim: int,
+        viewport_size: Optional[tuple[int, int]],
         use_fxaa: bool,
         reflect_materials: bool,
         reflect_lights: bool,
@@ -186,6 +584,7 @@ class _VtkRenderWorker(QObject):
                 cfg,
                 frame_index,
                 max_dim,
+                viewport_size,
                 use_fxaa,
                 reflect_materials,
                 reflect_lights,
@@ -219,6 +618,7 @@ class _VtkRenderWorker(QObject):
                     cfg,
                     frame_index,
                     max_dim,
+                    viewport_size,
                     use_fxaa,
                     reflect_materials,
                     reflect_lights,
@@ -231,6 +631,7 @@ class _VtkRenderWorker(QObject):
                         cfg,
                         frame_index=frame_index,
                         max_dim=max_dim,
+                        viewport_size=viewport_size,
                         use_fxaa=use_fxaa,
                         reflect_materials=reflect_materials,
                         reflect_lights=reflect_lights,
@@ -333,15 +734,23 @@ class RenderController(QObject):
     isPlayingChanged = Signal()
     loopPlaybackChanged = Signal()
     cliCommandChanged = Signal()
+    activePresetChanged = Signal()
+    uiThemeChanged = Signal()
 
     def __init__(
         self,
         initial_config: Optional[rm.RenderConfig] = None,
         image_provider: Optional[VtkImageProvider] = None,
+        ui_theme: Optional[str] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._defaults = rm.RenderConfig()
+        raw_theme = ui_theme if ui_theme is not None else os.environ.get("RENDER_ATOMS_UI_THEME", "light")
+        try:
+            self._ui_theme = _resolve_ui_theme(raw_theme)
+        except ValueError:
+            self._ui_theme = "light"
         self._process: Optional[QProcess] = None
         self._temp_cfg_path: Optional[Path] = None
         self._pending_preview_path: Optional[Path] = None
@@ -378,6 +787,11 @@ class RenderController(QObject):
         self._is_playing = False
         self._loop_playback = True
         self._cli_command = ""
+        self._active_preset = "screen"
+        self._viewport_w = 0
+        self._viewport_h = 0
+        self._rot_mat = np.eye(3, dtype=float)
+        self._shutdown_done = False
 
         self._live_timer = QTimer(self)
         self._live_timer.setSingleShot(True)
@@ -394,10 +808,69 @@ class RenderController(QObject):
         self._play_timer.timeout.connect(self._on_playback_tick)
 
         # Populate from defaults or provided RenderConfig
-        self._apply_config_values(initial_config if initial_config is not None else self._defaults, emit=False)
+        init_cfg = initial_config if initial_config is not None else self._defaults
+        self._apply_config_values(init_cfg, emit=False)
+        self._active_preset = self._detect_scene_preset(init_cfg)
         self._refresh_cli_command(emit=False)
 
+    def _detect_scene_preset(self, cfg: rm.RenderConfig) -> str:
+        for name, spec in rm.SCENE_PRESETS.items():
+            matched = True
+            for k, v in spec.items():
+                cur = getattr(cfg, k)
+                if isinstance(v, float):
+                    if abs(float(cur) - v) > 1e-6:
+                        matched = False
+                        break
+                elif cur != v:
+                    matched = False
+                    break
+            if matched:
+                return name
+        return ""
+
+    def _set_active_preset(self, name: str) -> None:
+        if self._active_preset != name:
+            self._active_preset = name
+            self.activePresetChanged.emit()
+
     # ---- Constant choice lists ----
+
+    @Property("QStringList", constant=True)
+    def scenePresets(self) -> list[str]:
+        return list(rm.SCENE_PRESETS)
+
+    @Property(str, notify=activePresetChanged)
+    def activePreset(self) -> str:
+        return self._active_preset
+
+    @Property("QStringList", constant=True)
+    def uiThemeNames(self) -> list[str]:
+        return list(UI_THEMES)
+
+    @Property("QStringList", constant=True)
+    def uiThemeLabels(self) -> list[str]:
+        return [str(UI_THEMES[k]["label"]) for k in UI_THEMES]
+
+    def _set_ui_theme(self, name: str) -> None:
+        try:
+            resolved = _resolve_ui_theme(name)
+        except ValueError as exc:
+            self._set_error(str(exc))
+            return
+        if resolved == self._ui_theme:
+            return
+        self._ui_theme = resolved
+        _apply_qt_theme_palette(resolved)
+        self.uiThemeChanged.emit()
+
+    @Property(str, lambda self: self._ui_theme, _set_ui_theme, notify=uiThemeChanged)
+    def uiTheme(self) -> str:
+        return self._ui_theme
+
+    @Property("QVariantMap", notify=uiThemeChanged)
+    def uiThemeColors(self) -> dict[str, Any]:
+        return dict(UI_THEMES[self._ui_theme])
 
     @Property("QStringList", constant=True)
     def boundaryModes(self) -> list[str]:
@@ -425,12 +898,18 @@ class RenderController(QObject):
 
     # ---- Internal helpers ----
 
+    def _sync_rot_mat(self) -> None:
+        self._rot_mat = rm._rotation_matrix_xyz(self._rx, self._ry, self._rz)
+
     def _set_attr(self, attr: str, value: Any, signal: Signal, update_cli: bool = True, live: bool = True) -> None:
         if getattr(self, attr) == value:
             return
         setattr(self, attr, value)
+        if attr in ("_rx", "_ry", "_rz"):
+            self._sync_rot_mat()
         signal.emit()
         if update_cli:
+            self._set_active_preset("")
             self._refresh_cli_command()
         if live and self._preview_mode == "live" and VTK_AVAILABLE:
             self._schedule_live_preview()
@@ -500,20 +979,23 @@ class RenderController(QObject):
             return 0
         self._render_req_id += 1
         req_id = self._render_req_id
+        vp_size = (
+            (self._viewport_w, self._viewport_h)
+            if (self._viewport_w >= 64 and self._viewport_h >= 64)
+            else None
+        )
         self._vtk_worker.submit(
             req_id,
             cfg,
             frame_index=self._current_frame,
-            max_dim=480 if interactive else 720,
-            use_fxaa=not interactive,
+            max_dim=1280,
+            viewport_size=vp_size,
+            use_fxaa=False,
             reflect_materials=self._reflect_materials,
             reflect_lights=self._reflect_lights,
             show_lights=self._show_lights,
         )
-        if interactive:
-            self._settle_timer.start()
-        else:
-            self._settle_timer.stop()
+        self._settle_timer.stop()
         return req_id
 
     def _render_live_preview(self) -> None:
@@ -572,12 +1054,23 @@ class RenderController(QObject):
     @Slot()
     def shutdown(self) -> None:
         """Stop timers, cancel any Blender render, and cleanly terminate the VTK worker."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
         self._live_timer.stop()
         self._settle_timer.stop()
         self.pausePlayback()
         self.cancelRender()
         if self._vtk_worker is not None:
             self._vtk_worker.shutdown()
+
+    @Slot()
+    def requestQuit(self) -> None:
+        """Cleanly stop background work and force the Qt event loop to exit."""
+        self.shutdown()
+        app = QGuiApplication.instance()
+        if app is not None:
+            QTimer.singleShot(0, lambda: app.exit(0))
 
     def _set_preview_mode(self, mode: str) -> None:
         m = mode.strip().lower()
@@ -647,6 +1140,7 @@ class RenderController(QObject):
         self._rx = float(rot[0])
         self._ry = float(rot[1])
         self._rz = float(rot[2])
+        self._sync_rot_mat()
         self._view_dir_x = float(cfg.view_dir[0])
         self._view_dir_y = float(cfg.view_dir[1])
         self._view_dir_z = float(cfg.view_dir[2])
@@ -809,6 +1303,7 @@ class RenderController(QObject):
         return rm.RenderConfig.model_validate(payload)
 
     def _build_cli_string(self) -> str:
+        d = self._defaults
         parts = ["render_atoms.py"]
         inp = self._input_file.strip()
         if inp:
@@ -825,23 +1320,23 @@ class RenderController(QObject):
             parts.extend(["--blend-out", self._blend_out.strip()])
         if self._frame_spec.strip():
             parts.extend(["--frame", self._frame_spec.strip()])
-        if abs(self._fps - 24.0) > 1e-6:
+        if abs(self._fps - float(d.fps)) > 1e-6:
             parts.extend(["--fps", _fmt_num(self._fps)])
         if self._save_frames:
             parts.append("--save-frames")
         if (self._repeat_x, self._repeat_y, self._repeat_z) != (1, 1, 1):
             parts.extend(["--repeat", str(self._repeat_x), str(self._repeat_y), str(self._repeat_z)])
-        if abs(self._bond_scale - 1.20) > 1e-6:
+        if abs(self._bond_scale - float(d.bond_scale)) > 1e-6:
             parts.extend(["--bond-scale", _fmt_num(self._bond_scale)])
-        if self._boundary != "vesta":
+        if self._boundary != d.boundary:
             parts.extend(["--boundary", self._boundary])
-        if self._color_scheme != "studio":
+        if self._color_scheme != d.color_scheme:
             parts.extend(["--color-scheme", self._color_scheme])
-        if self._material != "shiny":
+        if self._material != d.material:
             parts.extend(["--material", self._material])
-        if self._representation != "ball+stick":
+        if self._representation != d.representation:
             parts.extend(["--representation", self._representation])
-        if self._bg_color.strip() and self._bg_color.strip().lower() != "white":
+        if self._bg_color.strip() and self._bg_color.strip().lower() != d.bg_color.lower():
             parts.extend(["--bg-color", self._bg_color.strip()])
         if self._atom_colors.strip():
             try:
@@ -849,20 +1344,20 @@ class RenderController(QObject):
                     parts.extend(["--atom-color", f"{el}={col}"])
             except ValueError:
                 pass
-        if self._projection != "orthographic":
+        if self._projection != d.projection:
             parts.extend(["--projection", self._projection])
-        if abs(self._zoom - 1.0) > 1e-4:
+        if abs(self._zoom - float(d.zoom)) > 1e-4:
             parts.extend(["--zoom", _fmt_num(round(self._zoom, 2))])
-        if abs(self._rx) > 1e-6:
-            parts.extend(["--rx", _fmt_num(self._rx)])
-        if abs(self._ry) > 1e-6:
-            parts.extend(["--ry", _fmt_num(self._ry)])
-        if abs(self._rz) > 1e-6:
-            parts.extend(["--rz", _fmt_num(self._rz)])
+        if abs(round(self._rx, 1) - float(d.rx)) > 1e-6:
+            parts.extend(["--rx", _fmt_num(round(self._rx, 1))])
+        if abs(round(self._ry, 1) - float(d.ry)) > 1e-6:
+            parts.extend(["--ry", _fmt_num(round(self._ry, 1))])
+        if abs(round(self._rz, 1) - float(d.rz)) > 1e-6:
+            parts.extend(["--rz", _fmt_num(round(self._rz, 1))])
         if (
-            abs(self._view_dir_x) > 1e-6
-            or abs(self._view_dir_y) > 1e-6
-            or abs(self._view_dir_z - 1.0) > 1e-6
+            abs(self._view_dir_x - float(d.view_dir[0])) > 1e-6
+            or abs(self._view_dir_y - float(d.view_dir[1])) > 1e-6
+            or abs(self._view_dir_z - float(d.view_dir[2])) > 1e-6
         ):
             parts.extend(
                 [
@@ -874,19 +1369,19 @@ class RenderController(QObject):
             )
         if not self._unit_cell:
             parts.append("--no-unit-cell")
-        if self._light_preset != "studio":
+        if self._light_preset != d.light_preset:
             parts.extend(["--light-preset", self._light_preset])
-        if abs(self._light_energy - 1.0) > 1e-6:
+        if abs(self._light_energy - float(d.light_energy)) > 1e-6:
             parts.extend(["--light-energy", _fmt_num(self._light_energy)])
-        if abs(self._light_azimuth) > 1e-6:
+        if abs(self._light_azimuth - float(d.light_azimuth)) > 1e-6:
             parts.extend(["--light-azimuth", _fmt_num(self._light_azimuth)])
-        if abs(self._light_elevation) > 1e-6:
+        if abs(self._light_elevation - float(d.light_elevation)) > 1e-6:
             parts.extend(["--light-elevation", _fmt_num(self._light_elevation)])
-        if abs(self._light_size - 1.0) > 1e-6:
+        if abs(self._light_size - float(d.light_size)) > 1e-6:
             parts.extend(["--light-size", _fmt_num(self._light_size)])
         if self._env_strength.strip():
             parts.extend(["--env-strength", self._env_strength.strip()])
-        if abs(self._exposure - (-0.25)) > 1e-6:
+        if abs(self._exposure - float(d.exposure)) > 1e-6:
             parts.extend(["--exposure", _fmt_num(self._exposure)])
         if not self._shadows:
             parts.append("--no-shadows")
@@ -914,11 +1409,11 @@ class RenderController(QObject):
                     parts.extend([flag, _fmt_num(vx), _fmt_num(vy), _fmt_num(vz)])
                 except ValueError:
                     pass
-        if self._width != 1440:
+        if self._width != int(d.width):
             parts.extend(["--width", str(self._width)])
-        if self._height != 1440:
+        if self._height != int(d.height):
             parts.extend(["--height", str(self._height)])
-        if self._samples != 64:
+        if self._samples != int(d.samples):
             parts.extend(["--samples", str(self._samples)])
         return " ".join(shlex.quote(p) for p in parts)
 
@@ -967,11 +1462,50 @@ class RenderController(QObject):
             return url.toLocalFile()
         return s
 
+    @Slot(str)
+    def applyScenePreset(self, name: str) -> None:
+        try:
+            key = rm._resolve_scene_preset(name)
+            preset = rm.SCENE_PRESETS[key]
+            cur_cfg = self.build_config()
+            update = dict(preset)
+            update.update(
+                {
+                    "rotate": (0.0, 0.0, 0.0),
+                    "env_strength": None,
+                    "key_energy": None,
+                    "fill_energy": None,
+                    "rim_energy": None,
+                    "top_energy": None,
+                    "key_color": None,
+                    "fill_color": None,
+                    "rim_color": None,
+                    "top_color": None,
+                    "key_pos": None,
+                    "fill_pos": None,
+                    "rim_pos": None,
+                    "top_pos": None,
+                    "lights": [],
+                }
+            )
+            new_cfg = cur_cfg.model_copy(update=update)
+        except Exception as exc:
+            self._set_error(f"Failed to apply preset {name!r}: {exc}")
+            self._set_status("Preset failed")
+            return
+        self._apply_config_values(new_cfg, emit=True)
+        self._set_active_preset(key)
+        self._set_error("")
+        self._set_status(f"Preset: {key}")
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+
     @Slot(float, float, float)
     def applyRotationPreset(self, rx: float, ry: float, rz: float) -> None:
         self._rx = float(rx)
         self._ry = float(ry)
         self._rz = float(rz)
+        self._sync_rot_mat()
         self._view_dir_x = 0.0
         self._view_dir_y = 0.0
         self._view_dir_z = 1.0
@@ -981,6 +1515,7 @@ class RenderController(QObject):
         self.viewDirXChanged.emit()
         self.viewDirYChanged.emit()
         self.viewDirZChanged.emit()
+        self._set_active_preset("")
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._schedule_live_preview()
@@ -990,20 +1525,28 @@ class RenderController(QObject):
         cam_right, cam_up, cam_front = _camera_basis(
             (self._view_dir_x, self._view_dir_y, self._view_dir_z)
         )
-        r_cur = rm._rotation_matrix_xyz(self._rx, self._ry, self._rz)
         if roll_mode:
             r_delta = _axis_angle_matrix(cam_front, float(dx) * 0.45)
         else:
             r_yaw = _axis_angle_matrix(cam_up, float(dx) * 0.45)
             r_pitch = _axis_angle_matrix(cam_right, float(dy) * 0.45)
             r_delta = r_pitch @ r_yaw
-        rx, ry, rz = _decompose_xyz_deg(r_delta @ r_cur)
+        r_next = r_delta @ self._rot_mat
+        # Keep the accumulated rotation strictly orthonormal (SO(3)) to avoid drift/scale
+        u, _, vt = np.linalg.svd(r_next)
+        r_next = u @ vt
+        if float(np.linalg.det(r_next)) < 0.0:
+            u[:, -1] *= -1.0
+            r_next = u @ vt
+        self._rot_mat = r_next
+        rx, ry, rz = _decompose_xyz_deg(r_next)
         self._rx = rx
         self._ry = ry
         self._rz = rz
         self.rxChanged.emit()
         self.ryChanged.emit()
         self.rzChanged.emit()
+        self._set_active_preset("")
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=True)
@@ -1016,6 +1559,7 @@ class RenderController(QObject):
             return
         self._zoom = new_zoom
         self.zoomChanged.emit()
+        self._set_active_preset("")
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=True)
@@ -1042,8 +1586,22 @@ class RenderController(QObject):
         self._light_elevation = round(el, 1)
         self.lightAzimuthChanged.emit()
         self.lightElevationChanged.emit()
+        self._set_active_preset("")
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=True)
+
+    @Slot(int, int)
+    def setViewportSize(self, width: int, height: int) -> None:
+        w = int(width)
+        h = int(height)
+        if w < 64 or h < 64:
+            return
+        if abs(w - self._viewport_w) <= 1 and abs(h - self._viewport_h) <= 1:
+            return
+        self._viewport_w = w
+        self._viewport_h = h
+        if self._render_req_id > 0 and self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=True)
 
     @Slot()
@@ -1094,12 +1652,130 @@ class RenderController(QObject):
         self._set_playing(False)
         self.seekFrame(max(0, self._frame_count - 1))
 
+    @Slot("QVariantMap", result=bool)
+    def applyPanel(self, values: dict[str, Any]) -> bool:
+        """Atomically validate and apply staged popup panel values."""
+        field_map: dict[str, tuple[str, Any, str, bool, bool]] = {
+            # Structure
+            "inputFile": ("_input_file", str, "inputFileChanged", True, True),
+            "outputFile": ("_output_file", str, "outputFileChanged", True, False),
+            "svgOut": ("_svg_out", str, "svgOutChanged", True, False),
+            "svgOnly": ("_svg_only", bool, "svgOnlyChanged", True, False),
+            "saveBlend": ("_save_blend", bool, "saveBlendChanged", True, False),
+            "blendOut": ("_blend_out", str, "blendOutChanged", True, False),
+            "unitCell": ("_unit_cell", bool, "unitCellChanged", True, True),
+            "boundary": ("_boundary", str, "boundaryChanged", True, True),
+            "bondScale": ("_bond_scale", float, "bondScaleChanged", True, True),
+            "repeatX": ("_repeat_x", int, "repeatXChanged", True, True),
+            "repeatY": ("_repeat_y", int, "repeatYChanged", True, True),
+            "repeatZ": ("_repeat_z", int, "repeatZChanged", True, True),
+            "frameSpec": ("_frame_spec", str, "frameSpecChanged", True, True),
+            "fps": ("_fps", float, "fpsChanged", True, True),
+            "saveFrames": ("_save_frames", bool, "saveFramesChanged", True, False),
+            # Style
+            "representation": ("_representation", str, "representationChanged", True, True),
+            "colorScheme": ("_color_scheme", str, "colorSchemeChanged", True, True),
+            "material": ("_material", str, "materialChanged", True, True),
+            "bgColor": ("_bg_color", str, "bgColorChanged", True, True),
+            "atomColors": ("_atom_colors", str, "atomColorsChanged", True, True),
+            "reflectMaterials": ("_reflect_materials", bool, "reflectMaterialsChanged", False, True),
+            "uiTheme": ("_ui_theme", _resolve_ui_theme, "uiThemeChanged", False, False),
+            # Camera
+            "projection": ("_projection", str, "projectionChanged", True, True),
+            "zoom": ("_zoom", lambda v: max(0.25, min(10.0, float(v))), "zoomChanged", True, True),
+            "rx": ("_rx", float, "rxChanged", True, True),
+            "ry": ("_ry", float, "ryChanged", True, True),
+            "rz": ("_rz", float, "rzChanged", True, True),
+            "viewDirX": ("_view_dir_x", float, "viewDirXChanged", True, True),
+            "viewDirY": ("_view_dir_y", float, "viewDirYChanged", True, True),
+            "viewDirZ": ("_view_dir_z", float, "viewDirZChanged", True, True),
+            "width": ("_width", int, "widthChanged", True, True),
+            "height": ("_height", int, "heightChanged", True, True),
+            "samples": ("_samples", int, "samplesChanged", True, False),
+            # Lights
+            "lightPreset": ("_light_preset", str, "lightPresetChanged", True, True),
+            "lightEnergy": ("_light_energy", float, "lightEnergyChanged", True, True),
+            "lightAzimuth": ("_light_azimuth", float, "lightAzimuthChanged", True, True),
+            "lightElevation": ("_light_elevation", float, "lightElevationChanged", True, True),
+            "lightSize": ("_light_size", float, "lightSizeChanged", True, True),
+            "exposure": ("_exposure", float, "exposureChanged", True, True),
+            "envStrength": ("_env_strength", str, "envStrengthChanged", True, True),
+            "shadows": ("_shadows", bool, "shadowsChanged", True, True),
+            "reflectLights": ("_reflect_lights", bool, "reflectLightsChanged", False, True),
+            "showLights": ("_show_lights", bool, "showLightsChanged", False, True),
+            "keyEnergy": ("_key_energy", str, "keyEnergyChanged", True, True),
+            "fillEnergy": ("_fill_energy", str, "fillEnergyChanged", True, True),
+            "rimEnergy": ("_rim_energy", str, "rimEnergyChanged", True, True),
+            "topEnergy": ("_top_energy", str, "topEnergyChanged", True, True),
+            "keyColor": ("_key_color", str, "keyColorChanged", True, True),
+            "fillColor": ("_fill_color", str, "fillColorChanged", True, True),
+            "rimColor": ("_rim_color", str, "rimColorChanged", True, True),
+            "topColor": ("_top_color", str, "topColorChanged", True, True),
+            "keyPos": ("_key_pos", str, "keyPosChanged", True, True),
+            "fillPos": ("_fill_pos", str, "fillPosChanged", True, True),
+            "rimPos": ("_rim_pos", str, "rimPosChanged", True, True),
+            "topPos": ("_top_pos", str, "topPosChanged", True, True),
+        }
+
+        prev: dict[str, Any] = {}
+        changed_signals: list[str] = []
+        cli_dirty = False
+        live_dirty = False
+        fps_changed = False
+
+        try:
+            parsed: dict[str, tuple[str, Any, str, bool, bool]] = {}
+            for key, raw_val in values.items():
+                spec = field_map.get(str(key))
+                if spec is None:
+                    continue
+                attr, conv, sig_name, affects_cli, affects_live = spec
+                parsed[str(key)] = (attr, conv(raw_val), sig_name, affects_cli, affects_live)
+
+            for key, (attr, new_val, sig_name, affects_cli, affects_live) in parsed.items():
+                old_val = getattr(self, attr)
+                if old_val != new_val:
+                    prev[attr] = old_val
+                    setattr(self, attr, new_val)
+                    changed_signals.append(sig_name)
+                    if affects_cli:
+                        cli_dirty = True
+                    if affects_live:
+                        live_dirty = True
+                    if key == "fps":
+                        fps_changed = True
+
+            # Validate the combined state before committing
+            self.build_config()
+        except Exception as exc:
+            for attr, old_val in prev.items():
+                setattr(self, attr, old_val)
+            self._set_error(str(exc))
+            return False
+
+        self._set_error("")
+        if any(s in changed_signals for s in ("rxChanged", "ryChanged", "rzChanged")):
+            self._sync_rot_mat()
+        if "uiThemeChanged" in changed_signals:
+            _apply_qt_theme_palette(self._ui_theme)
+        for sig_name in changed_signals:
+            getattr(self, sig_name).emit()
+        if fps_changed and self._is_playing:
+            self._play_timer.setInterval(max(16, int(round(1000.0 / max(1.0, self._fps)))))
+        if cli_dirty:
+            self._set_active_preset("")
+            self._refresh_cli_command()
+        if live_dirty and self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+        return True
+
     @Slot(int, int)
     def applyResolutionPreset(self, width: int, height: int) -> None:
         self._width = int(width)
         self._height = int(height)
         self.widthChanged.emit()
         self.heightChanged.emit()
+        self._set_active_preset("")
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._schedule_live_preview()
@@ -1117,6 +1793,7 @@ class RenderController(QObject):
             self._set_status("Config load failed")
             return
         self._apply_config_values(cfg, emit=True)
+        self._set_active_preset(self._detect_scene_preset(cfg))
         self._set_error("")
         extra = f" ({len(cfg.lights)} custom lights)" if cfg.lights else ""
         self._set_status(f"Loaded {Path(path_str).name}{extra}")
@@ -1155,6 +1832,7 @@ class RenderController(QObject):
         keep_input = self._input_file
         self._apply_config_values(self._defaults, emit=True)
         self._set_attr("_input_file", keep_input, self.inputFileChanged)
+        self._set_active_preset("screen")
         self._set_error("")
         self._set_status("Reset options to defaults")
         if self._preview_mode == "live" and VTK_AVAILABLE:
@@ -1287,6 +1965,7 @@ class RenderController(QObject):
             return
         setattr(self, attr, value)
         signal.emit()
+        self._set_active_preset("")
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=False)
@@ -1354,6 +2033,7 @@ def launch_gui(
     initial_config: Optional[rm.RenderConfig] = None,
     input_file: Optional[str] = None,
     screenshot_out: Optional[str] = None,
+    ui_theme: Optional[str] = None,
 ) -> int:
     """Create and run the Qt 6 / QML GUI."""
     if initial_config is None:
@@ -1366,7 +2046,8 @@ def launch_gui(
     app.setApplicationName("render_atoms")
 
     provider = VtkImageProvider() if VTK_AVAILABLE else None
-    ctrl = RenderController(initial_config=initial_config, image_provider=provider)
+    ctrl = RenderController(initial_config=initial_config, image_provider=provider, ui_theme=ui_theme)
+    _apply_qt_theme_palette(ctrl.uiTheme)
     app.aboutToQuit.connect(ctrl.shutdown)
 
     engine = QQmlApplicationEngine()
@@ -1380,6 +2061,7 @@ def launch_gui(
         raise RuntimeError(f"Failed to load QML interface from {QML_FILE}")
 
     if screenshot_out:
+        app.processEvents()
         if VTK_AVAILABLE:
             ctrl.wait_for_preview(timeout_ms=15000)
         win = roots[0]
@@ -1387,12 +2069,42 @@ def launch_gui(
         app.processEvents()
         win.grabWindow().save(screenshot_out)
         ctrl.shutdown()
+        roots.clear()
+        del win
+        del engine
         return 0
 
     if VTK_AVAILABLE:
         QTimer.singleShot(0, ctrl.refreshLivePreview)
 
-    return app.exec()
+    interrupted = False
+    sigint_timer: Optional[QTimer] = None
+    prev_sigint = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    if on_main_thread:
+        def _handle_sigint(_signum, _frame) -> None:
+            nonlocal interrupted
+            interrupted = True
+            app.exit(130)
+
+        prev_sigint = signal.signal(signal.SIGINT, _handle_sigint)
+        sigint_timer = QTimer()
+        sigint_timer.setInterval(200)
+        sigint_timer.timeout.connect(lambda: None)
+        sigint_timer.start()
+
+    try:
+        rc = app.exec()
+    finally:
+        if sigint_timer is not None:
+            sigint_timer.stop()
+        if on_main_thread and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        ctrl.shutdown()
+        roots.clear()
+        del engine
+
+    return 130 if interrupted else rc
 
 
 def main() -> None:
