@@ -903,6 +903,10 @@ ApplicationWindow {
         property double dRx: 18.0
         property double dRy: -28.0
         property double dRz: 0.0
+        property double dTx: 0.0
+        property double dTy: 0.0
+        property double dTz: 0.0
+        property double dTransStep: 1.0
         property double dViewDirX: 0.0
         property double dViewDirY: 0.0
         property double dViewDirZ: 1.0
@@ -918,6 +922,9 @@ ApplicationWindow {
                 rx: dRx,
                 ry: dRy,
                 rz: dRz,
+                tx: dTx,
+                ty: dTy,
+                tz: dTz,
                 viewDirX: dViewDirX,
                 viewDirY: dViewDirY,
                 viewDirZ: dViewDirZ,
@@ -934,6 +941,9 @@ ApplicationWindow {
             dRx = ctrl.rx
             dRy = ctrl.ry
             dRz = ctrl.rz
+            dTx = ctrl.tx
+            dTy = ctrl.ty
+            dTz = ctrl.tz
             dViewDirX = ctrl.viewDirX
             dViewDirY = ctrl.viewDirY
             dViewDirZ = ctrl.viewDirZ
@@ -1138,39 +1148,149 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
+                        spacing: 6
+                        FormLabel { text: "Preset" }
+                        ComboBox {
+                            id: orientationCombo
+                            objectName: "orientationCombo"
+                            Layout.fillWidth: true
+                            model: ctrl.orientationPresets
+                            currentIndex: 0
+                            displayText: "Select: " + currentText
+                            onActivated: function(idx) {
+                                var preset = ctrl.orientationPresets[idx]
+                                var a = ctrl.orientationAngles(preset)
+                                cameraWin.dRx = a.rx; cameraWin.dRy = a.ry; cameraWin.dRz = a.rz
+                                cameraWin.dViewDirX = a.viewDirX; cameraWin.dViewDirY = a.viewDirY; cameraWin.dViewDirZ = a.viewDirZ
+                            }
+                        }
+                    }
+
+                    SectionHeading { text: "Translation (Å)" }
+
+                    RowLayout {
+                        Layout.fillWidth: true
                         spacing: 5
-                        Button {
-                            text: "VESTA"
+                        FormLabel { text: "X / Y / Z" }
+                        TextField {
+                            objectName: "txField"
                             Layout.fillWidth: true
-                            onClicked: {
-                                cameraWin.dRx = 0; cameraWin.dRy = 0; cameraWin.dRz = 0
-                                cameraWin.dViewDirX = 0; cameraWin.dViewDirY = 0; cameraWin.dViewDirZ = 1
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            text: cameraWin.dTx.toFixed(1)
+                            onTextEdited: {
+                                var v = parseFloat(text)
+                                if (isFinite(v)) cameraWin.dTx = v
+                            }
+                            onEditingFinished: {
+                                var v = parseFloat(text)
+                                if (isFinite(v)) cameraWin.dTx = v
+                            }
+                        }
+                        TextField {
+                            objectName: "tyField"
+                            Layout.fillWidth: true
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            text: cameraWin.dTy.toFixed(1)
+                            onTextEdited: {
+                                var v = parseFloat(text)
+                                if (isFinite(v)) cameraWin.dTy = v
+                            }
+                            onEditingFinished: {
+                                var v = parseFloat(text)
+                                if (isFinite(v)) cameraWin.dTy = v
+                            }
+                        }
+                        TextField {
+                            objectName: "tzField"
+                            Layout.fillWidth: true
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            text: cameraWin.dTz.toFixed(1)
+                            onTextEdited: {
+                                var v = parseFloat(text)
+                                if (isFinite(v)) cameraWin.dTz = v
+                            }
+                            onEditingFinished: {
+                                var v = parseFloat(text)
+                                if (isFinite(v)) cameraWin.dTz = v
                             }
                         }
                         Button {
-                            text: "3/4"
+                            text: "0"
+                            implicitWidth: 28
+                            font.pixelSize: 11
+                            onClicked: { cameraWin.dTx = 0; cameraWin.dTy = 0; cameraWin.dTz = 0 }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        Button {
+                            objectName: "transNegXBtn"
+                            text: "−X"
+                            font.pixelSize: 11
                             Layout.fillWidth: true
-                            onClicked: {
-                                cameraWin.dRx = 22; cameraWin.dRy = -32; cameraWin.dRz = 0
-                                cameraWin.dViewDirX = 0; cameraWin.dViewDirY = 0; cameraWin.dViewDirZ = 1
-                            }
+                            onClicked: cameraWin.dTx = Math.round((cameraWin.dTx - cameraWin.dTransStep) * 100) / 100
                         }
                         Button {
-                            text: "a-axis"
+                            objectName: "transPosXBtn"
+                            text: "+X"
+                            font.pixelSize: 11
                             Layout.fillWidth: true
-                            onClicked: {
-                                cameraWin.dRx = 0; cameraWin.dRy = -90; cameraWin.dRz = 0
-                                cameraWin.dViewDirX = 0; cameraWin.dViewDirY = 0; cameraWin.dViewDirZ = 1
-                            }
+                            onClicked: cameraWin.dTx = Math.round((cameraWin.dTx + cameraWin.dTransStep) * 100) / 100
                         }
                         Button {
-                            text: "b-axis"
+                            objectName: "transNegYBtn"
+                            text: "−Y"
+                            font.pixelSize: 11
                             Layout.fillWidth: true
-                            onClicked: {
-                                cameraWin.dRx = 90; cameraWin.dRy = 0; cameraWin.dRz = 0
-                                cameraWin.dViewDirX = 0; cameraWin.dViewDirY = 0; cameraWin.dViewDirZ = 1
+                            onClicked: cameraWin.dTy = Math.round((cameraWin.dTy - cameraWin.dTransStep) * 100) / 100
+                        }
+                        Button {
+                            objectName: "transPosYBtn"
+                            text: "+Y"
+                            font.pixelSize: 11
+                            Layout.fillWidth: true
+                            onClicked: cameraWin.dTy = Math.round((cameraWin.dTy + cameraWin.dTransStep) * 100) / 100
+                        }
+                        Button {
+                            objectName: "transNegZBtn"
+                            text: "−Z"
+                            font.pixelSize: 11
+                            Layout.fillWidth: true
+                            onClicked: cameraWin.dTz = Math.round((cameraWin.dTz - cameraWin.dTransStep) * 100) / 100
+                        }
+                        Button {
+                            objectName: "transPosZBtn"
+                            text: "+Z"
+                            font.pixelSize: 11
+                            Layout.fillWidth: true
+                            onClicked: cameraWin.dTz = Math.round((cameraWin.dTz + cameraWin.dTransStep) * 100) / 100
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        FormLabel { text: "Step (Å)" }
+                        TextField {
+                            Layout.preferredWidth: 72
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            text: cameraWin.dTransStep.toString()
+                            onTextEdited: {
+                                var v = parseFloat(text)
+                                if (isFinite(v) && v > 0) cameraWin.dTransStep = v
+                            }
+                            onEditingFinished: {
+                                var v = parseFloat(text)
+                                if (isFinite(v) && v > 0) cameraWin.dTransStep = v
                             }
                         }
+                        Item { Layout.fillWidth: true }
                     }
 
                     RowLayout {

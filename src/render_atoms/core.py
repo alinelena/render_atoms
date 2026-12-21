@@ -688,6 +688,106 @@ def _rotation_matrix_xyz(rx_deg: float, ry_deg: float, rz_deg: float):
     return mat_z @ mat_y @ mat_x
 
 
+ORIENTATION_PRESETS = ("3/4", "a", "b", "c", "a*", "b*", "c*")
+
+ORIENTATION_ALIASES = {
+    "three-quarter": "3/4",
+    "three_quarter": "3/4",
+    "a-axis": "a",
+    "b-axis": "b",
+    "c-axis": "c",
+    "a-star": "a*",
+    "astar": "a*",
+    "a*": "a*",
+    "b-star": "b*",
+    "bstar": "b*",
+    "b*": "b*",
+    "c-star": "c*",
+    "cstar": "c*",
+    "c*": "c*",
+}
+
+
+def _resolve_orientation(name: str) -> str:
+    key = str(name).strip().lower()
+    if key in ORIENTATION_PRESETS:
+        return key
+    if key in ORIENTATION_ALIASES:
+        return ORIENTATION_ALIASES[key]
+    raise ValueError(
+        f"Unknown orientation {name!r}. Choose from: {', '.join(ORIENTATION_PRESETS)}."
+    )
+
+
+def _rotation_matrix_to_euler_xyz(rot_mat) -> tuple[float, float, float]:
+    """Extract (rx, ry, rz) degrees matching R = Rz @ Ry @ Rx."""
+    import numpy as np
+
+    r = np.asarray(rot_mat, dtype=float)
+    sy = float(np.clip(-r[2, 0], -1.0, 1.0))
+    ry = math.asin(sy)
+    cy = math.cos(ry)
+    if abs(cy) > 1e-6:
+        rx = math.atan2(float(r[2, 1]), float(r[2, 2]))
+        rz = math.atan2(float(r[1, 0]), float(r[0, 0]))
+    else:
+        rz = 0.0
+        rx = math.atan2(float(-r[1, 2]), float(r[1, 1]))
+    return (
+        round(math.degrees(rx), 2),
+        round(math.degrees(ry), 2),
+        round(math.degrees(rz), 2),
+    )
+
+
+def _compute_orientation_euler(cell, orientation: str) -> tuple[float, float, float]:
+    """Compute (rx, ry, rz) degrees for 3/4, a, b, c, a*, b*, or c*.
+
+    Uses real lattice vectors (a, b, c) or reciprocal plane normals (a*, b*, c*)
+    when a valid 3D cell is provided; falls back to Cartesian X, Y, Z otherwise.
+    """
+    import numpy as np
+
+    key = _resolve_orientation(orientation)
+    if key == "3/4":
+        return (22.0, -32.0, 0.0)
+
+    arr = np.asarray(cell, dtype=float).reshape(3, 3) if cell is not None else np.eye(3, dtype=float)
+    if abs(float(np.linalg.det(arr))) < 1e-6:
+        arr = np.eye(3, dtype=float)
+
+    a_vec, b_vec, c_vec = arr[0], arr[1], arr[2]
+
+    def _unit(v):
+        n = float(np.linalg.norm(v))
+        if n < 1e-12:
+            return np.array([0.0, 0.0, 1.0], dtype=float)
+        return v / n
+
+    if key == "a":
+        n_vec, up_pref, up_alt = a_vec, b_vec, c_vec
+    elif key == "b":
+        n_vec, up_pref, up_alt = b_vec, c_vec, a_vec
+    elif key == "c":
+        n_vec, up_pref, up_alt = c_vec, b_vec, a_vec
+    elif key == "a*":
+        n_vec, up_pref, up_alt = np.cross(b_vec, c_vec), b_vec, c_vec
+    elif key == "b*":
+        n_vec, up_pref, up_alt = np.cross(c_vec, a_vec), c_vec, a_vec
+    else:  # "c*"
+        n_vec, up_pref, up_alt = np.cross(a_vec, b_vec), b_vec, a_vec
+
+    z_hat = _unit(n_vec)
+    u_proj = up_pref - float(np.dot(up_pref, z_hat)) * z_hat
+    if float(np.linalg.norm(u_proj)) < 1e-6:
+        u_proj = up_alt - float(np.dot(up_alt, z_hat)) * z_hat
+    y_hat = _unit(u_proj)
+    x_hat = _unit(np.cross(y_hat, z_hat))
+
+    rot_mat = np.vstack([x_hat, y_hat, z_hat])
+    return _rotation_matrix_to_euler_xyz(rot_mat)
+
+
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".gif"}
 
 
@@ -958,6 +1058,7 @@ def extract_trajectory(
     rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
     representation: str = "ball+stick",
     selections: list[Any] | None = None,
+    translation: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> dict:
     """Read one or more frames from any CIF, EXTXYZ, or XYZ file for Blender."""
     import numpy as np
@@ -1041,6 +1142,12 @@ def extract_trajectory(
             pos_arr = pos_arr @ rot_mat.T
             if len(cell_corners):
                 cell_corners = cell_corners @ rot_mat.T
+        tx, ty, tz = (float(translation[0]), float(translation[1]), float(translation[2]))
+        if abs(tx) > 1e-12 or abs(ty) > 1e-12 or abs(tz) > 1e-12:
+            t_vec = np.array([tx, ty, tz], dtype=float)
+            pos_arr = pos_arr + t_vec
+            if len(cell_corners):
+                cell_corners = cell_corners + t_vec
 
         syms = rf["symbols"]
         cut_arr = rf["cutoffs"]
@@ -1852,6 +1959,7 @@ if typer is not None and ConfigDict is not None:
         rx: float = 18.0
         ry: float = -28.0
         rz: float = 0.0
+        translate: tuple[float, float, float] = (0.0, 0.0, 0.0)
         view_dir: tuple[float, float, float] = (0.0, 0.0, 1.0)
         projection: Literal["perspective", "orthographic"] = "perspective"
         zoom: float = Field(default=1.0, gt=0.0, le=20.0)
@@ -2012,6 +2120,7 @@ if typer is not None and ConfigDict is not None:
             if raw["repeat"] is not None:
                 raw["repeat"] = list(raw["repeat"])
             raw["rotate"] = list(raw["rotate"])
+            raw["translate"] = list(raw["translate"])
             raw["view_dir"] = list(raw["view_dir"])
             for pos_key in ("key_pos", "fill_pos", "rim_pos", "top_pos"):
                 if raw[pos_key] is not None:
@@ -2128,6 +2237,7 @@ def run_stage1(cfg: "RenderConfig") -> None:
         rotation_deg=rotation_deg,
         representation=cfg.representation,
         selections=cfg.selections,
+        translation=cfg.translate,
     )
     data["bg"] = bg
     data["view_dir"] = view_dir
@@ -3503,9 +3613,17 @@ if typer is not None:
             Optional[float],
             typer.Option("--rz", help="Rotation angle around Z axis in degrees (added to rotate)."),
         ] = None,
+        translate: Annotated[
+            Optional[tuple[float, float, float]],
+            typer.Option("--translate", metavar="TX TY TZ", help="Translate the centered system along view X, Y, Z axes in Angstroms."),
+        ] = None,
         view_dir: Annotated[
             Optional[tuple[float, float, float]],
             typer.Option("--view-dir", metavar="VX VY VZ", help="Camera viewing direction vector (default: 0 0 1, VESTA orientation: +a right, +b up, +c out)."),
+        ] = None,
+        orientation: Annotated[
+            Optional[str],
+            typer.Option("--orientation", "--view", help="Crystal viewing orientation: 3/4, a, b, c, a*, b*, or c*."),
         ] = None,
         projection: Annotated[
             Optional[str],
@@ -3665,6 +3783,7 @@ if typer is not None:
                 "rx": rx,
                 "ry": ry,
                 "rz": rz,
+                "translate": translate,
                 "view_dir": view_dir,
                 "projection": projection,
                 "zoom": zoom,
@@ -3702,6 +3821,24 @@ if typer is not None:
 
             if ui_theme is not None:
                 merged["ui_theme"] = ui_theme
+
+            if orientation is not None:
+                ori_key = _resolve_orientation(orientation)
+                inp_path = Path(str(merged.get("input_file", "MOF-5.cif"))).expanduser().resolve()
+                cell_mat = None
+                if inp_path.is_file():
+                    from ase.io import read as ase_read
+
+                    f_idx = _parse_frame_index(merged.get("frame"))
+                    loaded = ase_read(str(inp_path), index=f_idx)
+                    first_at = loaded[0] if isinstance(loaded, list) else loaded
+                    if bool(first_at.pbc.any()):
+                        cell_mat = first_at.get_cell()
+                ori_rx, ori_ry, ori_rz = _compute_orientation_euler(cell_mat, ori_key)
+                merged["rx"] = ori_rx
+                merged["ry"] = ori_ry
+                merged["rz"] = ori_rz
+                merged["view_dir"] = (0.0, 0.0, 1.0)
 
             # Merge CLI --atom-color entries on top of config atom_color entries
             if atom_color is not None:

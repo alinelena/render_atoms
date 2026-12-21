@@ -837,13 +837,22 @@ class VtkStructureRenderer:
 
         self._actors_key = actors_key
 
-    def _apply_transform(self, rx_deg: float, ry_deg: float, rz_deg: float) -> None:
+    def _apply_transform(
+        self,
+        rx_deg: float,
+        ry_deg: float,
+        rz_deg: float,
+        translate: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> None:
         rot = rm._rotation_matrix_xyz(rx_deg, ry_deg, rz_deg)
         mat = vtkMatrix4x4()
         mat.Identity()
         for r in range(3):
             for c in range(3):
                 mat.SetElement(r, c, float(rot[r, c]))
+        mat.SetElement(0, 3, float(translate[0]))
+        mat.SetElement(1, 3, float(translate[1]))
+        mat.SetElement(2, 3, float(translate[2]))
         for actor in self._actors:
             actor.SetUserMatrix(mat)
 
@@ -1219,7 +1228,7 @@ class VtkStructureRenderer:
         bbox_radius = max(bbox_radius, rep_bbox_r)
 
         rx, ry, rz = cfg.effective_rotation()
-        self._apply_transform(rx, ry, rz)
+        self._apply_transform(rx, ry, rz, translate=cfg.translate)
 
         cam_right, cam_up, cam_front = self._apply_camera(
             bbox_radius,

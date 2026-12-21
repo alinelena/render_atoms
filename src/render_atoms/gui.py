@@ -775,6 +775,9 @@ class RenderController(QObject):
     rxChanged = Signal()
     ryChanged = Signal()
     rzChanged = Signal()
+    txChanged = Signal()
+    tyChanged = Signal()
+    tzChanged = Signal()
     viewDirXChanged = Signal()
     viewDirYChanged = Signal()
     viewDirZChanged = Signal()
@@ -875,6 +878,8 @@ class RenderController(QObject):
         self._selections: list[rm.SelectionRule] = []
         self._sel_ctx_key: Optional[tuple[Any, ...]] = None
         self._sel_ctx: Any = None
+        self._cell_cache_key: Optional[tuple[Any, ...]] = None
+        self._cell_cache_mat: Optional[np.ndarray] = None
         from render_atoms.selections import detect_agent_backends
 
         self._agent_backends_info: list[dict[str, Any]] = detect_agent_backends()
@@ -1051,6 +1056,10 @@ class RenderController(QObject):
     @Property("QStringList", constant=True)
     def projectionModes(self) -> list[str]:
         return ["orthographic", "perspective"]
+
+    @Property("QStringList", constant=True)
+    def orientationPresets(self) -> list[str]:
+        return list(rm.ORIENTATION_PRESETS)
 
     @Property("QStringList", constant=True)
     def lightPresets(self) -> list[str]:
@@ -1471,6 +1480,9 @@ class RenderController(QObject):
         self._rx = float(rot[0])
         self._ry = float(rot[1])
         self._rz = float(rot[2])
+        self._tx = float(cfg.translate[0])
+        self._ty = float(cfg.translate[1])
+        self._tz = float(cfg.translate[2])
         self._sync_rot_mat()
         self._view_dir_x = float(cfg.view_dir[0])
         self._view_dir_y = float(cfg.view_dir[1])
@@ -1543,6 +1555,9 @@ class RenderController(QObject):
                 self.rxChanged,
                 self.ryChanged,
                 self.rzChanged,
+                self.txChanged,
+                self.tyChanged,
+                self.tzChanged,
                 self.viewDirXChanged,
                 self.viewDirYChanged,
                 self.viewDirZChanged,
@@ -1617,6 +1632,7 @@ class RenderController(QObject):
             "rx": float(self._rx),
             "ry": float(self._ry),
             "rz": float(self._rz),
+            "translate": (float(self._tx), float(self._ty), float(self._tz)),
             "view_dir": (float(self._view_dir_x), float(self._view_dir_y), float(self._view_dir_z)),
             "projection": self._projection,
             "zoom": float(self._zoom),
@@ -1709,6 +1725,13 @@ class RenderController(QObject):
             parts.extend(["--ry", _fmt_num(round(self._ry, 1))])
         if abs(round(self._rz, 1) - float(d.rz)) > 1e-6:
             parts.extend(["--rz", _fmt_num(round(self._rz, 1))])
+        if abs(self._tx) > 1e-6 or abs(self._ty) > 1e-6 or abs(self._tz) > 1e-6:
+            parts.extend([
+                "--translate",
+                _fmt_num(round(self._tx, 2)),
+                _fmt_num(round(self._ty, 2)),
+                _fmt_num(round(self._tz, 2)),
+            ])
         if (
             abs(self._view_dir_x - float(d.view_dir[0])) > 1e-6
             or abs(self._view_dir_y - float(d.view_dir[1])) > 1e-6
@@ -1854,6 +1877,83 @@ class RenderController(QObject):
         self._set_status(f"Preset: {key}")
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=False)
+
+    def _get_current_cell(self) -> Optional[np.ndarray]:
+        inp = self._input_file.strip()
+        if not inp:
+            return None
+        path = Path(inp).expanduser().resolve()
+        if not path.is_file():
+            return None
+        mtime = path.stat().st_mtime_ns
+        frame_spec = self._frame_spec.strip()
+        key = (str(path), mtime, frame_spec, int(self._current_frame))
+        if key == self._cell_cache_key:
+            return self._cell_cache_mat
+        try:
+            from ase.io import read as ase_read
+
+            ase_idx = rm._parse_frame_index(frame_spec or None)
+            loaded = ase_read(str(path), index=ase_idx)
+            atoms_list = loaded if isinstance(loaded, list) else [loaded]
+            if not atoms_list:
+                return None
+            idx = max(0, min(int(self._current_frame), len(atoms_list) - 1))
+            at = atoms_list[idx]
+            mat = np.array(at.get_cell(), dtype=float) if bool(at.pbc.any()) else None
+        except Exception:
+            mat = None
+        self._cell_cache_key = key
+        self._cell_cache_mat = mat
+        return mat
+
+    @Slot(str, result="QVariantMap")
+    def orientationAngles(self, name: str) -> dict[str, float]:
+        """Return (rx, ry, rz, viewDir) for vesta, a, b, c, a*, b*, or c*."""
+        try:
+            rx, ry, rz = rm._compute_orientation_euler(self._get_current_cell(), name)
+        except Exception as exc:
+            self._set_error(str(exc))
+            return {"rx": float(self._rx), "ry": float(self._ry), "rz": float(self._rz), "viewDirX": 0.0, "viewDirY": 0.0, "viewDirZ": 1.0}
+        return {"rx": float(rx), "ry": float(ry), "rz": float(rz), "viewDirX": 0.0, "viewDirY": 0.0, "viewDirZ": 1.0}
+
+    @Slot(str)
+    def applyOrientation(self, name: str) -> None:
+        """Snap the live camera view to vesta, a, b, c, a*, b*, or c*."""
+        try:
+            key = rm._resolve_orientation(name)
+            rx, ry, rz = rm._compute_orientation_euler(self._get_current_cell(), key)
+        except Exception as exc:
+            self._set_error(str(exc))
+            return
+        self.applyRotationPreset(rx, ry, rz)
+        self._set_status(f"View: {key}")
+
+    @Slot(float, float, float)
+    def nudgeTranslate(self, dx: float, dy: float, dz: float) -> None:
+        self._tx = round(self._tx + float(dx), 3)
+        self._ty = round(self._ty + float(dy), 3)
+        self._tz = round(self._tz + float(dz), 3)
+        self.txChanged.emit()
+        self.tyChanged.emit()
+        self.tzChanged.emit()
+        self._set_active_preset("")
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
+
+    @Slot()
+    def resetTranslation(self) -> None:
+        self._tx = 0.0
+        self._ty = 0.0
+        self._tz = 0.0
+        self.txChanged.emit()
+        self.tyChanged.emit()
+        self.tzChanged.emit()
+        self._set_active_preset("")
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._schedule_live_preview()
 
     @Slot(float, float, float)
     def applyRotationPreset(self, rx: float, ry: float, rz: float) -> None:
@@ -2041,6 +2141,9 @@ class RenderController(QObject):
             "rx": ("_rx", float, "rxChanged", True, True),
             "ry": ("_ry", float, "ryChanged", True, True),
             "rz": ("_rz", float, "rzChanged", True, True),
+            "tx": ("_tx", float, "txChanged", True, True),
+            "ty": ("_ty", float, "tyChanged", True, True),
+            "tz": ("_tz", float, "tzChanged", True, True),
             "viewDirX": ("_view_dir_x", float, "viewDirXChanged", True, True),
             "viewDirY": ("_view_dir_y", float, "viewDirYChanged", True, True),
             "viewDirZ": ("_view_dir_z", float, "viewDirZChanged", True, True),
@@ -2458,6 +2561,9 @@ class RenderController(QObject):
     rx = Property(float, lambda self: self._rx, lambda self, v: self._set_attr("_rx", float(v), self.rxChanged), notify=rxChanged)
     ry = Property(float, lambda self: self._ry, lambda self, v: self._set_attr("_ry", float(v), self.ryChanged), notify=ryChanged)
     rz = Property(float, lambda self: self._rz, lambda self, v: self._set_attr("_rz", float(v), self.rzChanged), notify=rzChanged)
+    tx = Property(float, lambda self: self._tx, lambda self, v: self._set_attr("_tx", float(v), self.txChanged), notify=txChanged)
+    ty = Property(float, lambda self: self._ty, lambda self, v: self._set_attr("_ty", float(v), self.tyChanged), notify=tyChanged)
+    tz = Property(float, lambda self: self._tz, lambda self, v: self._set_attr("_tz", float(v), self.tzChanged), notify=tzChanged)
     viewDirX = Property(float, lambda self: self._view_dir_x, lambda self, v: self._set_attr("_view_dir_x", float(v), self.viewDirXChanged), notify=viewDirXChanged)
     viewDirY = Property(float, lambda self: self._view_dir_y, lambda self, v: self._set_attr("_view_dir_y", float(v), self.viewDirYChanged), notify=viewDirYChanged)
     viewDirZ = Property(float, lambda self: self._view_dir_z, lambda self, v: self._set_attr("_view_dir_z", float(v), self.viewDirZChanged), notify=viewDirZChanged)
