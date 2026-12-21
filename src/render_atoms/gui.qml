@@ -36,6 +36,7 @@ ApplicationWindow {
         styleWin.visible = false
         cameraWin.visible = false
         lightsWin.visible = false
+        selectionsWin.visible = false
         logWin.visible = false
         ctrl.requestQuit()
     }
@@ -1704,6 +1705,655 @@ ApplicationWindow {
     }
 
     Window {
+        id: selectionsWin
+        objectName: "selectionsWin"
+        transientParent: win
+        title: "Selections & Group Styles — render_atoms"
+        width: 580
+        height: 600
+        minimumWidth: 500
+        minimumHeight: 460
+        visible: false
+        color: win.t.surfaceBg
+
+        palette.window: win.t.surfaceBg
+        palette.windowText: win.t.textPrimary
+        palette.base: win.t.inputBg
+        palette.alternateBase: win.t.subtleBg
+        palette.text: win.t.textPrimary
+        palette.button: win.t.subtleBg
+        palette.buttonText: win.t.textPrimary
+        palette.highlight: win.t.accent
+        palette.highlightedText: win.t.onAccent
+        palette.placeholderText: win.t.placeholderText
+        palette.mid: win.t.border
+        palette.dark: win.t.divider
+
+        property var origSnapshot: ({})
+        property bool appliedInSession: false
+        property string panelError: ""
+        property string parseInfo: ""
+        property bool parseIsError: false
+        property string dAgentBackend: ctrl.agentBackend
+        property var dRules: []
+        property int rulesRev: 0
+
+        Connections {
+            target: ctrl
+            function onAgentParseCompleted(res) {
+                if (!res || !res.ok) {
+                    selectionsWin.parseInfo = (res && res.error) ? res.error : "Could not parse instruction."
+                    selectionsWin.parseIsError = true
+                    return
+                }
+                var copy = selectionsWin.cloneRules(selectionsWin.dRules)
+                var added = res.rules || []
+                for (var i = 0; i < added.length; i++) {
+                    copy.push(added[i])
+                }
+                selectionsWin.setRulesList(copy)
+                selectionsWin.parseInfo = "Added " + added.length + " rule" + (added.length === 1 ? "" : "s") + " (" + res.source + ")."
+                selectionsWin.parseIsError = false
+                selectionsWin.panelError = ""
+                agentInput.text = ""
+            }
+        }
+
+        function cloneRules(arr) {
+            var out = []
+            if (!arr) return out
+            for (var i = 0; i < arr.length; i++) {
+                var r = arr[i]
+                out.push({
+                    query: r.query !== undefined ? String(r.query) : "",
+                    representation: r.representation !== undefined ? String(r.representation) : "",
+                    material: r.material !== undefined ? String(r.material) : "",
+                    color: r.color !== undefined ? String(r.color) : "",
+                    color_scheme: r.color_scheme !== undefined ? String(r.color_scheme) : "",
+                    atom_scale: r.atom_scale !== undefined ? String(r.atom_scale) : "",
+                    bond_scale: r.bond_scale !== undefined ? String(r.bond_scale) : "",
+                    opacity: r.opacity !== undefined ? String(r.opacity) : "",
+                    polyhedron: r.polyhedron !== undefined ? Boolean(r.polyhedron) : false,
+                    polyhedron_opacity: r.polyhedron_opacity !== undefined ? String(r.polyhedron_opacity) : "",
+                    polyhedron_edges: r.polyhedron_edges !== undefined ? Boolean(r.polyhedron_edges) : true,
+                    enabled: r.enabled !== undefined ? Boolean(r.enabled) : true,
+                    name: r.name !== undefined ? String(r.name) : ""
+                })
+            }
+            return out
+        }
+
+        function currentDraftMap() {
+            return { selections: cloneRules(dRules) }
+        }
+
+        function setRulesList(newList) {
+            dRules = cloneRules(newList)
+            rulesRev = rulesRev + 1
+        }
+
+        function addEmptyRule() {
+            var copy = cloneRules(dRules)
+            copy.push({
+                query: "",
+                representation: "wire",
+                material: "",
+                color: "",
+                color_scheme: "",
+                atom_scale: "",
+                bond_scale: "",
+                opacity: "",
+                polyhedron: false,
+                polyhedron_opacity: "",
+                polyhedron_edges: true,
+                enabled: true,
+                name: ""
+            })
+            setRulesList(copy)
+        }
+
+        function removeRuleAt(idx) {
+            var copy = cloneRules(dRules)
+            if (idx >= 0 && idx < copy.length) {
+                copy.splice(idx, 1)
+                setRulesList(copy)
+            }
+        }
+
+        function moveRule(idx, delta) {
+            var target = idx + delta
+            var copy = cloneRules(dRules)
+            if (idx < 0 || idx >= copy.length || target < 0 || target >= copy.length) return
+            var tmp = copy[idx]
+            copy[idx] = copy[target]
+            copy[target] = tmp
+            setRulesList(copy)
+        }
+
+        function updateRuleField(idx, field, value) {
+            if (idx >= 0 && idx < dRules.length) {
+                dRules[idx][field] = value
+            }
+        }
+
+        function runAgentParse(text) {
+            var cmd = String(text || "").trim()
+            if (cmd === "") {
+                parseInfo = "Enter a selection instruction first."
+                parseIsError = true
+                return false
+            }
+            parseInfo = "Parsing with " + selectionsWin.dAgentBackend + "..."
+            parseIsError = false
+            ctrl.requestAgentParse(cmd, selectionsWin.dAgentBackend)
+            return true
+        }
+
+        function openPanel() {
+            dRules = cloneRules(ctrl.selectionsModel)
+            dAgentBackend = ctrl.agentBackend
+            rulesRev = rulesRev + 1
+            origSnapshot = currentDraftMap()
+            appliedInSession = false
+            panelError = ""
+            parseInfo = ""
+            parseIsError = false
+            show()
+            raise()
+            requestActivate()
+        }
+
+        function applyDraft() {
+            if (ctrl.applyPanel(currentDraftMap())) {
+                appliedInSession = true
+                panelError = ""
+                return true
+            }
+            panelError = ctrl.errorText
+            return false
+        }
+
+        function okAndClose() {
+            if (applyDraft()) {
+                appliedInSession = false
+                visible = false
+            }
+        }
+
+        function cancelAndClose() {
+            if (appliedInSession) {
+                ctrl.applyPanel(origSnapshot)
+            }
+            appliedInSession = false
+            panelError = ""
+            visible = false
+        }
+
+        onClosing: function(close) {
+            if (win.quitting) {
+                close.accepted = true
+                return
+            }
+            close.accepted = false
+            cancelAndClose()
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 0
+
+            // Agent command bar
+            Rectangle {
+                Layout.fillWidth: true
+                color: win.t.windowBg
+                implicitHeight: agentCol.implicitHeight + 20
+
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: win.t.borderWidth
+                    color: win.t.divider
+                }
+
+                ColumnLayout {
+                    id: agentCol
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        TextField {
+                            id: agentInput
+                            objectName: "agentInput"
+                            Layout.fillWidth: true
+                            font.pixelSize: 12
+                            enabled: !ctrl.isParsingAgent
+                            placeholderText: "e.g. show the polyhedrons on the metallic nodes, or water wire"
+                            onAccepted: selectionsWin.runAgentParse(text)
+                        }
+
+                        ComboBox {
+                            id: agentBackendCombo
+                            objectName: "agentBackendCombo"
+                            Layout.preferredWidth: 108
+                            implicitHeight: 30
+                            font.pixelSize: 11
+                            enabled: !ctrl.isParsingAgent
+                            model: ctrl.agentBackends
+                            currentIndex: Math.max(0, ctrl.agentBackends.indexOf(selectionsWin.dAgentBackend))
+                            onActivated: function(idx) {
+                                selectionsWin.dAgentBackend = ctrl.agentBackends[idx]
+                            }
+                        }
+
+                        Button {
+                            objectName: "parseAddBtn"
+                            text: ctrl.isParsingAgent ? "Asking..." : "Parse & Add"
+                            implicitHeight: 30
+                            enabled: !ctrl.isParsingAgent
+                            onClicked: selectionsWin.runAgentParse(agentInput.text)
+                        }
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 5
+
+                        Label {
+                            text: "Examples:"
+                            font.pixelSize: 10
+                            color: win.t.textMuted
+                            height: 22
+                            verticalAlignment: Text.AlignVCenter
+                        }
+
+                        Repeater {
+                            model: [
+                                { label: "Metal polyhedra", cmd: "show the polyhedrons on the metallic nodes" },
+                                { label: "Water → wire", cmd: "water wire, the rest ball and stick" },
+                                { label: "Atoms 1-20 → wire", cmd: "atoms 1-20 wire" },
+                                { label: "Hide H", cmd: "hide hydrogens" },
+                                { label: "Metals → CPK", cmd: "metals cpk" },
+                                { label: "Guests → glass", cmd: "guests translucent blue glass" }
+                            ]
+
+                            Button {
+                                text: modelData.label
+                                implicitHeight: 22
+                                font.pixelSize: 10
+                                leftPadding: 7
+                                rightPadding: 7
+                                topPadding: 2
+                                bottomPadding: 2
+                                enabled: !ctrl.isParsingAgent
+                                onClicked: {
+                                    agentInput.text = modelData.cmd
+                                    selectionsWin.runAgentParse(modelData.cmd)
+                                }
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: selectionsWin.parseInfo !== ""
+                        text: selectionsWin.parseInfo
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                        color: selectionsWin.parseIsError ? win.t.dangerSoftText : win.t.textSecondary
+                    }
+                }
+            }
+
+            // Scrollable rules list
+            Flickable {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: width
+                contentHeight: rulesCol.implicitHeight + 20
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                ColumnLayout {
+                    id: rulesCol
+                    width: parent.width - 20
+                    x: 10
+                    y: 10
+                    spacing: 8
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: "Rules applied top → bottom (later rules override earlier ones; indices are 1-based):"
+                            font.pixelSize: 11
+                            color: win.t.textMuted
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Button {
+                            objectName: "addRuleBtn"
+                            text: "+ Add Rule"
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            onClicked: selectionsWin.addEmptyRule()
+                        }
+
+                        Button {
+                            objectName: "clearRulesBtn"
+                            text: "Clear All"
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            enabled: selectionsWin.dRules.length > 0
+                            onClicked: selectionsWin.setRulesList([])
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: selectionsWin.dRules.length === 0
+                        color: win.t.subtleBg
+                        border.color: win.t.border
+                        border.width: win.t.borderWidth
+                        radius: 6
+                        implicitHeight: 68
+
+                        Label {
+                            anchors.centerIn: parent
+                            width: parent.width - 24
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 12
+                            color: win.t.textMuted
+                            text: "No selection rules yet. Type an instruction above or click + Add Rule."
+                        }
+                    }
+
+                    Repeater {
+                        id: rulesRepeater
+                        model: selectionsWin.rulesRev >= 0 ? selectionsWin.dRules : []
+
+                        delegate: Rectangle {
+                            id: ruleCard
+                            Layout.fillWidth: true
+                            color: win.t.subtleBg
+                            border.color: cardEnabledChk.checked ? win.t.border : win.t.divider
+                            border.width: win.t.borderWidth
+                            radius: 6
+                            implicitHeight: cardInner.implicitHeight + 16
+                            opacity: cardEnabledChk.checked ? 1.0 : 0.72
+
+                            property int ruleIdx: index
+                            property string matchText: ctrl.previewSelectionMatch(modelData.query || "")
+                            property bool isInvalidMatch: matchText.indexOf("Invalid:") === 0
+
+                            ColumnLayout {
+                                id: cardInner
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                spacing: 6
+
+                                // Header row: enable, query, badge, reorder, delete
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 5
+
+                                    CheckBox {
+                                        id: cardEnabledChk
+                                        checked: modelData.enabled !== undefined ? Boolean(modelData.enabled) : true
+                                        padding: 0
+                                        onToggled: selectionsWin.updateRuleField(ruleCard.ruleIdx, "enabled", checked)
+                                    }
+
+                                    TextField {
+                                        id: cardQueryField
+                                        Layout.fillWidth: true
+                                        font.pixelSize: 12
+                                        text: modelData.query || ""
+                                        placeholderText: "water, index 1-20, element Zr, guests..."
+                                        onTextEdited: {
+                                            selectionsWin.updateRuleField(ruleCard.ruleIdx, "query", text)
+                                            ruleCard.matchText = ctrl.previewSelectionMatch(text)
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        visible: ruleCard.matchText !== ""
+                                        color: ruleCard.isInvalidMatch ? win.t.dangerSoftBg : win.t.windowBg
+                                        border.color: ruleCard.isInvalidMatch ? win.t.dangerSoftBorder : win.t.border
+                                        border.width: win.t.borderWidth
+                                        radius: 4
+                                        implicitHeight: 24
+                                        implicitWidth: Math.min(140, badgeLbl.implicitWidth + 12)
+
+                                        Label {
+                                            id: badgeLbl
+                                            anchors.centerIn: parent
+                                            width: Math.min(128, implicitWidth)
+                                            elide: Text.ElideRight
+                                            font.pixelSize: 10
+                                            color: ruleCard.isInvalidMatch ? win.t.dangerSoftText : win.t.textSecondary
+                                            text: ruleCard.matchText
+                                            ToolTip.visible: badgeMa.containsMouse && ruleCard.isInvalidMatch
+                                            ToolTip.text: ruleCard.matchText
+                                        }
+
+                                        MouseArea {
+                                            id: badgeMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            acceptedButtons: Qt.NoButton
+                                        }
+                                    }
+
+                                    Button {
+                                        text: "↑"
+                                        implicitWidth: 24
+                                        implicitHeight: 24
+                                        padding: 0
+                                        enabled: ruleCard.ruleIdx > 0
+                                        onClicked: selectionsWin.moveRule(ruleCard.ruleIdx, -1)
+                                    }
+
+                                    Button {
+                                        text: "↓"
+                                        implicitWidth: 24
+                                        implicitHeight: 24
+                                        padding: 0
+                                        enabled: ruleCard.ruleIdx < selectionsWin.dRules.length - 1
+                                        onClicked: selectionsWin.moveRule(ruleCard.ruleIdx, 1)
+                                    }
+
+                                    Button {
+                                        text: "×"
+                                        implicitWidth: 24
+                                        implicitHeight: 24
+                                        padding: 0
+                                        onClicked: selectionsWin.removeRuleAt(ruleCard.ruleIdx)
+                                    }
+                                }
+
+                                // Override controls row 1
+                                GridLayout {
+                                    Layout.fillWidth: true
+                                    columns: 4
+                                    columnSpacing: 6
+                                    rowSpacing: 4
+
+                                    Label { text: "Rep"; font.pixelSize: 10; color: win.t.textMuted }
+                                    Label { text: "Material"; font.pixelSize: 10; color: win.t.textMuted }
+                                    Label { text: "Color"; font.pixelSize: 10; color: win.t.textMuted }
+                                    Label { text: "Scheme"; font.pixelSize: 10; color: win.t.textMuted }
+
+                                    ComboBox {
+                                        Layout.fillWidth: true
+                                        implicitHeight: 26
+                                        font.pixelSize: 11
+                                        model: ctrl.selectionRepresentationStyles
+                                        currentIndex: Math.max(0, ctrl.selectionRepresentationStyles.indexOf(modelData.representation || ""))
+                                        displayText: currentText === "" ? "(default)" : currentText
+                                        onActivated: function(idx) {
+                                            selectionsWin.updateRuleField(ruleCard.ruleIdx, "representation", ctrl.selectionRepresentationStyles[idx])
+                                        }
+                                    }
+
+                                    ComboBox {
+                                        Layout.fillWidth: true
+                                        implicitHeight: 26
+                                        font.pixelSize: 11
+                                        model: ctrl.selectionMaterialStyles
+                                        currentIndex: Math.max(0, ctrl.selectionMaterialStyles.indexOf(modelData.material || ""))
+                                        displayText: currentText === "" ? "(default)" : currentText
+                                        onActivated: function(idx) {
+                                            selectionsWin.updateRuleField(ruleCard.ruleIdx, "material", ctrl.selectionMaterialStyles[idx])
+                                        }
+                                    }
+
+                                    TextField {
+                                        Layout.fillWidth: true
+                                        implicitHeight: 26
+                                        font.pixelSize: 11
+                                        text: modelData.color || ""
+                                        placeholderText: "e.g. blue / #2563eb"
+                                        onTextEdited: selectionsWin.updateRuleField(ruleCard.ruleIdx, "color", text)
+                                    }
+
+                                    ComboBox {
+                                        Layout.fillWidth: true
+                                        implicitHeight: 26
+                                        font.pixelSize: 11
+                                        model: ctrl.selectionColorSchemes
+                                        currentIndex: Math.max(0, ctrl.selectionColorSchemes.indexOf(modelData.color_scheme || ""))
+                                        displayText: currentText === "" ? "(default)" : currentText
+                                        onActivated: function(idx) {
+                                            selectionsWin.updateRuleField(ruleCard.ruleIdx, "color_scheme", ctrl.selectionColorSchemes[idx])
+                                        }
+                                    }
+                                }
+
+                                // Override controls row 2: scales & opacity
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Label { text: "Atom ×"; font.pixelSize: 10; color: win.t.textMuted }
+                                    TextField {
+                                        Layout.preferredWidth: 58
+                                        implicitHeight: 24
+                                        font.pixelSize: 11
+                                        text: modelData.atom_scale || ""
+                                        placeholderText: "1.0"
+                                        onTextEdited: selectionsWin.updateRuleField(ruleCard.ruleIdx, "atom_scale", text)
+                                    }
+
+                                    Label { text: "Bond ×"; font.pixelSize: 10; color: win.t.textMuted }
+                                    TextField {
+                                        Layout.preferredWidth: 58
+                                        implicitHeight: 24
+                                        font.pixelSize: 11
+                                        text: modelData.bond_scale || ""
+                                        placeholderText: "1.0"
+                                        onTextEdited: selectionsWin.updateRuleField(ruleCard.ruleIdx, "bond_scale", text)
+                                    }
+
+                                    Label { text: "Opacity"; font.pixelSize: 10; color: win.t.textMuted }
+                                    Slider {
+                                        id: opSlider
+                                        Layout.fillWidth: true
+                                        from: 0.05
+                                        to: 1.0
+                                        stepSize: 0.05
+                                        value: (modelData.opacity !== undefined && modelData.opacity !== "") ? Number(modelData.opacity) : 1.0
+                                        onMoved: {
+                                            var valStr = value >= 0.995 ? "" : value.toFixed(2)
+                                            selectionsWin.updateRuleField(ruleCard.ruleIdx, "opacity", valStr)
+                                            opValLbl.text = value >= 0.995 ? "def" : Math.round(value * 100) + "%"
+                                        }
+                                    }
+                                    Label {
+                                        id: opValLbl
+                                        Layout.preferredWidth: 34
+                                        horizontalAlignment: Text.AlignRight
+                                        font.pixelSize: 10
+                                        color: win.t.textSecondary
+                                        text: (modelData.opacity !== undefined && modelData.opacity !== "") ? (Math.round(Number(modelData.opacity) * 100) + "%") : "def"
+                                    }
+                                }
+
+                                // Override controls row 3: coordination polyhedra
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    CheckBox {
+                                        id: cardPolyChk
+                                        text: "Polyhedra"
+                                        font.pixelSize: 11
+                                        padding: 0
+                                        checked: Boolean(modelData.polyhedron)
+                                        onToggled: selectionsWin.updateRuleField(ruleCard.ruleIdx, "polyhedron", checked)
+                                    }
+
+                                    CheckBox {
+                                        text: "Edges"
+                                        font.pixelSize: 11
+                                        padding: 0
+                                        enabled: cardPolyChk.checked
+                                        checked: modelData.polyhedron_edges !== undefined ? Boolean(modelData.polyhedron_edges) : true
+                                        onToggled: selectionsWin.updateRuleField(ruleCard.ruleIdx, "polyhedron_edges", checked)
+                                    }
+
+                                    Label {
+                                        text: "Poly opacity"
+                                        font.pixelSize: 10
+                                        color: cardPolyChk.checked ? win.t.textMuted : win.t.placeholderText
+                                    }
+
+                                    Slider {
+                                        id: polyOpSlider
+                                        Layout.fillWidth: true
+                                        from: 0.10
+                                        to: 1.0
+                                        stepSize: 0.05
+                                        enabled: cardPolyChk.checked
+                                        value: (modelData.polyhedron_opacity !== undefined && modelData.polyhedron_opacity !== "") ? Number(modelData.polyhedron_opacity) : 0.45
+                                        onMoved: {
+                                            selectionsWin.updateRuleField(ruleCard.ruleIdx, "polyhedron_opacity", value.toFixed(2))
+                                            polyOpValLbl.text = Math.round(value * 100) + "%"
+                                        }
+                                    }
+
+                                    Label {
+                                        id: polyOpValLbl
+                                        Layout.preferredWidth: 34
+                                        horizontalAlignment: Text.AlignRight
+                                        font.pixelSize: 10
+                                        color: cardPolyChk.checked ? win.t.textSecondary : win.t.placeholderText
+                                        text: (modelData.polyhedron_opacity !== undefined && modelData.polyhedron_opacity !== "") ? (Math.round(Number(modelData.polyhedron_opacity) * 100) + "%") : "45%"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            PopupFooter {
+                errorText: selectionsWin.panelError
+                onCancelClicked: selectionsWin.cancelAndClose()
+                onApplyClicked: selectionsWin.applyDraft()
+                onOkClicked: selectionsWin.okAndClose()
+            }
+        }
+    }
+
+    Window {
         id: logWin
         objectName: "logWin"
         transientParent: win
@@ -1844,6 +2494,12 @@ ApplicationWindow {
                     text: "Lights"
                     active: lightsWin.visible
                     onClicked: win.toggleToolWindow(lightsWin)
+                }
+                ToolMenuButton {
+                    objectName: "selectBtn"
+                    text: ctrl.selectionCount > 0 ? ("Select (" + ctrl.selectionCount + ")") : "Select"
+                    active: selectionsWin.visible
+                    onClicked: win.toggleToolWindow(selectionsWin)
                 }
 
                 ComboBox {

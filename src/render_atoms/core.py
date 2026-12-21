@@ -203,6 +203,38 @@ MATERIAL_DESCRIPTIONS = {
 }
 
 REPRESENTATION_STYLES = ("ball+stick", "stick", "wire", "cpk", "covalent", "ball+wire")
+SELECTION_REPRESENTATION_STYLES = REPRESENTATION_STYLES + ("hidden",)
+
+UI_THEME_NAMES = (
+    "light",
+    "dark",
+    "high-contrast-light",
+    "high-contrast-dark",
+    "deuteranopia",
+    "protanopia",
+    "tritanopia",
+    "achromatopsia",
+)
+
+UI_THEME_ALIASES = {
+    "default": "light",
+    "hc-light": "high-contrast-light",
+    "high_contrast_light": "high-contrast-light",
+    "hc": "high-contrast-dark",
+    "high-contrast": "high-contrast-dark",
+    "hc-dark": "high-contrast-dark",
+    "high_contrast_dark": "high-contrast-dark",
+    "deutan": "deuteranopia",
+    "green-blind": "deuteranopia",
+    "protan": "protanopia",
+    "red-blind": "protanopia",
+    "tritan": "tritanopia",
+    "blue-yellow": "tritanopia",
+    "mono": "achromatopsia",
+    "monochrome": "achromatopsia",
+    "grayscale": "achromatopsia",
+    "greyscale": "achromatopsia",
+}
 
 REPRESENTATION_ALIASES = {
     "ball-and-stick": "ball+stick",
@@ -399,6 +431,23 @@ def _resolve_representation(value: str) -> str:
         return REPRESENTATION_ALIASES[key]
     all_names = list(REPRESENTATION_STYLES) + sorted(REPRESENTATION_ALIASES)
     raise ValueError(f"Unknown representation {value!r}. Choose from: {', '.join(all_names)}.")
+
+
+def _resolve_selection_representation(value: str) -> str:
+    key = value.strip().lower()
+    if key in ("hidden", "hide", "invisible", "none", "off"):
+        return "hidden"
+    return _resolve_representation(value)
+
+
+def _resolve_ui_theme_name(name: str) -> str:
+    key = str(name).strip().lower()
+    if key in UI_THEME_NAMES:
+        return key
+    if key in UI_THEME_ALIASES:
+        return UI_THEME_ALIASES[key]
+    all_names = list(UI_THEME_NAMES) + sorted(UI_THEME_ALIASES)
+    raise ValueError(f"Unknown GUI theme {name!r}. Choose from: {', '.join(all_names)}.")
 
 
 def _representation_bond_radius(representation: str) -> float:
@@ -908,6 +957,7 @@ def extract_trajectory(
     atom_color_overrides: dict[str, tuple[float, float, float]] | None = None,
     rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0),
     representation: str = "ball+stick",
+    selections: list[Any] | None = None,
 ) -> dict:
     """Read one or more frames from any CIF, EXTXYZ, or XYZ file for Blender."""
     import numpy as np
@@ -971,6 +1021,9 @@ def extract_trajectory(
 
     frames_out: list[dict] = []
     global_bbox_r = 1.0
+    has_selections = bool(selections)
+    global_style_table: dict[str, dict] = {}
+    global_style_key_to_id: dict[tuple[Any, ...], str] = {}
 
     for idx, rf in enumerate(raw_frames):
         cell = rf["cell"]
@@ -1018,13 +1071,86 @@ def extract_trajectory(
                         continue
                 bonds.append({"i": a, "j": b, "sym_i": syms[a], "sym_j": syms[b]})
 
-        atom_radii_arr = np.array([element_styles[s]["radius"] for s in syms], dtype=float)
-        max_atom_r = float(np.max(np.linalg.norm(pos_arr, axis=1) + atom_radii_arr))
+        atoms_frame = [
+            {"symbol": sym, "pos": [float(c) for c in pos]}
+            for sym, pos in zip(syms, pos_arr)
+        ]
+        bonds_frame = bonds
+
+        if has_selections:
+            from render_atoms.selections import resolve_frame_styles
+
+            resolved = resolve_frame_styles(
+                atoms=atoms_frame,
+                bonds=bonds_frame,
+                home_indices=home_indices,
+                n_home=rf["n_home"],
+                base_color_scheme=color_scheme,
+                base_material=material_preset,
+                base_representation=rep,
+                base_atom_color_overrides=atom_color_overrides,
+                selections=selections or [],
+                non_metals=NON_METALS,
+            )
+            # Remap local style_ids into global_style_table
+            local_to_global: dict[str, str] = {}
+            for local_sid, entry in resolved["style_table"].items():
+                skey = (
+                    entry.get("symbol"),
+                    entry.get("representation"),
+                    entry.get("material_preset"),
+                    tuple(round(float(x), 5) for x in entry.get("base_color", ())),
+                    round(float(entry.get("radius", 0.5)), 5),
+                    round(float(entry.get("opacity", 1.0)), 4),
+                    entry.get("shader"),
+                )
+                gsid = global_style_key_to_id.get(skey)
+                if gsid is None:
+                    gsid = f"s{len(global_style_table)}"
+                    global_style_key_to_id[skey] = gsid
+                    global_style_table[gsid] = dict(entry)
+                local_to_global[local_sid] = gsid
+
+            atoms_frame = [
+                {
+                    "symbol": a["symbol"],
+                    "pos": a["pos"],
+                    "style_id": local_to_global[a["style_id"]],
+                }
+                for a in resolved["atoms"]
+            ]
+            bonds_frame = [
+                {
+                    **b,
+                    "style_i": local_to_global[b["style_i"]],
+                    "style_j": local_to_global[b["style_j"]],
+                }
+                for b in resolved["bonds"]
+            ]
+            polyhedra_frame = [
+                {
+                    **p,
+                    "style_id": local_to_global[p["style_id"]],
+                }
+                for p in resolved.get("polyhedra", [])
+            ]
+            if atoms_frame:
+                vis_pos = np.array([a["pos"] for a in atoms_frame], dtype=float)
+                vis_r = np.array([global_style_table[a["style_id"]]["radius"] for a in atoms_frame], dtype=float)
+                max_atom_r = float(np.max(np.linalg.norm(vis_pos, axis=1) + vis_r))
+            else:
+                max_atom_r = 1.0
+        else:
+            polyhedra_frame = []
+            atom_radii_arr = np.array([element_styles[s]["radius"] for s in syms], dtype=float)
+            max_atom_r = float(np.max(np.linalg.norm(pos_arr, axis=1) + atom_radii_arr))
+
         max_cell_r = float(np.max(np.linalg.norm(cell_corners, axis=1))) if len(cell_corners) else 0.0
         global_bbox_r = max(global_bbox_r, max_atom_r, max_cell_r)
 
         counts: dict[str, int] = {}
-        for s in syms:
+        for a in atoms_frame:
+            s = a["symbol"]
             counts[s] = counts.get(s, 0) + 1
 
         frames_out.append({
@@ -1032,11 +1158,9 @@ def extract_trajectory(
             "has_cell": rf["has_cell"],
             "home_atom_count": rf["n_home"],
             "element_counts": counts,
-            "atoms": [
-                {"symbol": sym, "pos": [float(c) for c in pos]}
-                for sym, pos in zip(syms, pos_arr)
-            ],
-            "bonds": bonds,
+            "atoms": atoms_frame,
+            "bonds": bonds_frame,
+            "polyhedra": polyhedra_frame,
             "cell_corners": [[float(c) for c in pt] for pt in cell_corners],
             "cell_edges": cell_edges,
         })
@@ -1077,6 +1201,8 @@ def extract_trajectory(
         "bbox_radius": global_bbox_r,
         "frames": frames_out,
     }
+    if global_style_table:
+        payload["style_table"] = global_style_table
     # Preserve top-level single-frame keys for backward compatibility
     if not is_traj:
         payload.update({
@@ -1086,6 +1212,7 @@ def extract_trajectory(
             "element_counts": first["element_counts"],
             "atoms": first["atoms"],
             "bonds": first["bonds"],
+            "polyhedra": first["polyhedra"],
             "cell_corners": first["cell_corners"],
             "cell_edges": first["cell_edges"],
         })
@@ -1642,6 +1769,62 @@ if typer is not None and ConfigDict is not None:
             _parse_rgb_color(v)
             return v
 
+    class SelectionRule(BaseModel):
+        """Per-group atom selection and style override rule."""
+
+        model_config = ConfigDict(extra="forbid")
+
+        query: str
+        representation: Optional[str] = None
+        material: Optional[str] = None
+        color: Optional[str] = None
+        color_scheme: Optional[Literal["studio", "jmol", "vesta", "cpk", "vmd", "pymol", "pastel"]] = None
+        atom_scale: Optional[float] = Field(default=None, gt=0.0, le=10.0)
+        bond_scale: Optional[float] = Field(default=None, gt=0.0, le=10.0)
+        opacity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+        polyhedron: Optional[bool] = None
+        polyhedron_opacity: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+        polyhedron_edges: Optional[bool] = None
+        enabled: bool = True
+        name: str = ""
+
+        @field_validator("query")
+        @classmethod
+        def _validate_query(cls, v: str) -> str:
+            from render_atoms.selections import validate_query
+
+            return validate_query(v)
+
+        @field_validator("representation", mode="before")
+        @classmethod
+        def _validate_sel_rep(cls, v: Any) -> Optional[str]:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                return None
+            return _resolve_selection_representation(str(v))
+
+        @field_validator("material", mode="before")
+        @classmethod
+        def _validate_sel_mat(cls, v: Any) -> Optional[str]:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                return None
+            return _resolve_material_preset(str(v))
+
+        @field_validator("color", mode="before")
+        @classmethod
+        def _validate_sel_color(cls, v: Any) -> Optional[str]:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                return None
+            s = str(v).strip()
+            _parse_rgb_color(s)
+            return s
+
+        @field_validator("color_scheme", mode="before")
+        @classmethod
+        def _normalize_sel_scheme(cls, v: Any) -> Any:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                return None
+            return str(v).strip().lower()
+
     class RenderConfig(BaseModel):
         """Validated configuration schema for rendering CIF/EXTXYZ structures."""
 
@@ -1663,6 +1846,7 @@ if typer is not None and ConfigDict is not None:
         material: str = "shiny"
         representation: str = "ball+stick"
         atom_color: dict[str, str] = Field(default_factory=dict)
+        selections: list[SelectionRule] = Field(default_factory=list)
         bg_color: str = "studio"
         rotate: tuple[float, float, float] = (0.0, 0.0, 0.0)
         rx: float = 18.0
@@ -1699,6 +1883,7 @@ if typer is not None and ConfigDict is not None:
         blender: Optional[str] = None
         ffmpeg: Optional[str] = None
         export_only: str = ""
+        ui_theme: Optional[str] = None
 
         @field_validator("frame", mode="before")
         @classmethod
@@ -1805,6 +1990,15 @@ if typer is not None and ConfigDict is not None:
             if math.sqrt(vx * vx + vy * vy + vz * vz) < 1e-8:
                 raise ValueError("view_dir must be a non-zero vector.")
             return v
+
+        @field_validator("ui_theme", mode="before")
+        @classmethod
+        def _validate_ui_theme(cls, v: Any) -> Optional[str]:
+            if v is None:
+                return None
+            if isinstance(v, str) and not v.strip():
+                return None
+            return _resolve_ui_theme_name(str(v))
 
         def effective_rotation(self) -> tuple[float, float, float]:
             return (
@@ -1933,6 +2127,7 @@ def run_stage1(cfg: "RenderConfig") -> None:
         atom_color_overrides=atom_color_overrides,
         rotation_deg=rotation_deg,
         representation=cfg.representation,
+        selections=cfg.selections,
     )
     data["bg"] = bg
     data["view_dir"] = view_dir
@@ -2135,6 +2330,7 @@ def _create_principled_material(
     coat_weight: float = 0.8,
     coat_roughness: float = 0.03,
     coat_ior: float = 1.5,
+    alpha: float = 1.0,
 ):
     import bpy
 
@@ -2155,6 +2351,8 @@ def _create_principled_material(
     _set_input(bsdf, "Coat Weight", coat_weight)
     _set_input(bsdf, "Coat Roughness", coat_roughness)
     _set_input(bsdf, "Coat IOR", coat_ior)
+    if alpha < 0.999:
+        _set_input(bsdf, "Alpha", max(0.0, min(1.0, float(alpha))))
 
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
     return mat
@@ -2168,6 +2366,7 @@ def _create_glass_material(
     coat_weight: float = 1.0,
     coat_roughness: float = 0.02,
     ior: float = 1.52,
+    alpha: float = 1.0,
 ):
     """Translucent Fresnel crystal/glass shader without dark refraction artifacts."""
     import bpy
@@ -2210,8 +2409,9 @@ def _create_glass_material(
     map_range.clamp = True
     map_range.inputs["From Min"].default_value = 0.0
     map_range.inputs["From Max"].default_value = 1.0
-    map_range.inputs["To Min"].default_value = 0.28
-    map_range.inputs["To Max"].default_value = 0.82
+    alpha_scale = max(0.0, min(1.0, float(alpha)))
+    map_range.inputs["To Min"].default_value = 0.28 * alpha_scale
+    map_range.inputs["To Max"].default_value = 0.82 * alpha_scale
 
     nt.links.new(layer_weight.outputs["Facing"], map_range.inputs["Value"])
     nt.links.new(map_range.outputs["Result"], mix.inputs["Fac"])
@@ -2226,6 +2426,7 @@ def _build_materials(element_styles: dict[str, dict]) -> dict:
     for sym, style in sorted(element_styles.items()):
         shader = style.get("shader", "principled")
         base_color = tuple(style["base_color"])
+        alpha = float(style.get("opacity", 1.0))
         if shader == "glass":
             materials[sym] = _create_glass_material(
                 f"Mat_{sym}",
@@ -2235,6 +2436,7 @@ def _build_materials(element_styles: dict[str, dict]) -> dict:
                 coat_weight=float(style["coat_weight"]),
                 coat_roughness=float(style["coat_roughness"]),
                 ior=float(style.get("coat_ior", 1.52)),
+                alpha=alpha,
             )
         else:
             materials[sym] = _create_principled_material(
@@ -2246,6 +2448,7 @@ def _build_materials(element_styles: dict[str, dict]) -> dict:
                 coat_weight=float(style["coat_weight"]),
                 coat_roughness=float(style["coat_roughness"]),
                 coat_ior=float(style.get("coat_ior", 1.60 if not style["is_metal"] else 1.50)),
+                alpha=alpha,
             )
     materials["Default"] = _create_principled_material(
         "Mat_Default",
@@ -2370,13 +2573,14 @@ def _build_atoms(
         templates = {}
     for i, atom in enumerate(atoms_data):
         sym = atom["symbol"]
-        if sym not in templates:
-            mat = materials.get(sym, materials["Default"])
-            rad = float(element_styles[sym]["radius"]) if sym in element_styles else 0.50
-            templates[sym] = _build_atom_mesh(sym, rad, mat)
+        style_key = atom.get("style_id") or sym
+        if style_key not in templates:
+            mat = materials.get(style_key, materials["Default"])
+            rad = float(element_styles[style_key]["radius"]) if style_key in element_styles else 0.50
+            templates[style_key] = _build_atom_mesh(style_key, rad, mat)
         if sym not in sub_cols:
             sub_cols[sym] = _make_collection(f"Atoms_{sym}", col)
-        obj = bpy.data.objects.new(f"{sym}_{i}", templates[sym])
+        obj = bpy.data.objects.new(f"{sym}_{i}", templates[style_key])
         obj.location = tuple(atom["pos"])
         sub_cols[sym].objects.link(obj)
     return templates
@@ -2436,11 +2640,11 @@ def _build_bonds(
     import bpy
     from mathutils import Vector
 
-    if not bonds_data or bond_radius <= 0.0:
+    if not bonds_data:
         return
 
     col = _make_collection("Bonds", root_col)
-    bms: dict[str, bmesh.types.BMesh] = {}
+    bms: dict[tuple[str, float], bmesh.types.BMesh] = {}
 
     for bond in bonds_data:
         ai = atoms_data[bond["i"]]
@@ -2448,24 +2652,108 @@ def _build_bonds(
         pi = Vector(ai["pos"])
         pj = Vector(aj["pos"])
         mid = (pi + pj) * 0.5
-        si = bond["sym_i"]
-        sj = bond["sym_j"]
+        si = bond.get("style_i") or bond["sym_i"]
+        sj = bond.get("style_j") or bond["sym_j"]
+        ri = float(bond.get("rad_i", bond_radius))
+        rj = float(bond.get("rad_j", bond_radius))
 
-        if si not in bms:
-            bms[si] = bmesh.new()
-        if sj not in bms:
-            bms[sj] = bmesh.new()
+        if ri > 0.0:
+            ki = (si, round(ri, 4))
+            if ki not in bms:
+                bms[ki] = bmesh.new()
+            _add_cylinder_to_bm(bms[ki], pi, mid, ri, segments=20, cap_ends=False)
+        if rj > 0.0:
+            kj = (sj, round(rj, 4))
+            if kj not in bms:
+                bms[kj] = bmesh.new()
+            _add_cylinder_to_bm(bms[kj], mid, pj, rj, segments=20, cap_ends=False)
 
-        _add_cylinder_to_bm(bms[si], pi, mid, bond_radius, segments=20, cap_ends=False)
-        _add_cylinder_to_bm(bms[sj], mid, pj, bond_radius, segments=20, cap_ends=False)
-
-    for sym, bm in sorted(bms.items()):
-        mesh = bpy.data.meshes.new(f"Mesh_Bonds_{sym}")
+    for (style_key, rad), bm in sorted(bms.items()):
+        mesh = bpy.data.meshes.new(f"Mesh_Bonds_{style_key}_{rad:.4f}")
         bm.to_mesh(mesh)
         bm.free()
-        mesh.materials.append(materials.get(sym, materials["Default"]))
-        obj = bpy.data.objects.new(f"Bonds_{sym}", mesh)
+        mesh.materials.append(materials.get(style_key, materials["Default"]))
+        obj = bpy.data.objects.new(f"Bonds_{style_key}_{rad:.4f}", mesh)
         col.objects.link(obj)
+
+
+def _build_polyhedra(
+    polyhedra_data: list[dict],
+    styles_map: dict[str, dict],
+    materials: dict,
+    root_col,
+) -> None:
+    """Build flat-faceted coordination polyhedra and optional sharp wireframe edges."""
+    import bmesh
+    import bpy
+
+    if not polyhedra_data:
+        return
+
+    col = _make_collection("Polyhedra", root_col)
+    by_style: dict[str, list[dict]] = {}
+    for p in polyhedra_data:
+        sid = str(p.get("style_id") or p.get("symbol") or "Default")
+        by_style.setdefault(sid, []).append(p)
+
+    edge_radius = 0.028
+    for sid, plist in sorted(by_style.items()):
+        bm = bmesh.new()
+        edge_bm = bmesh.new()
+        has_edges = False
+        for p in plist:
+            verts = p.get("vertices") or []
+            faces = p.get("faces") or []
+            if len(verts) < 3 or not faces:
+                continue
+            bm_verts = [bm.verts.new(tuple(v)) for v in verts]
+            for tri in faces:
+                if len(tri) != 3:
+                    continue
+                try:
+                    f = bm.faces.new((bm_verts[tri[0]], bm_verts[tri[1]], bm_verts[tri[2]]))
+                    f.smooth = False
+                except ValueError:
+                    pass
+            if p.get("show_edges", True):
+                for edge in p.get("edges") or []:
+                    if len(edge) == 2:
+                        _add_cylinder_to_bm(
+                            edge_bm,
+                            verts[edge[0]],
+                            verts[edge[1]],
+                            edge_radius,
+                            segments=10,
+                            cap_ends=False,
+                        )
+                        has_edges = True
+
+        mesh = bpy.data.meshes.new(f"Mesh_Polyhedra_{sid}")
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.materials.append(materials.get(sid, materials["Default"]))
+        obj = bpy.data.objects.new(f"Polyhedra_{sid}", mesh)
+        col.objects.link(obj)
+
+        if has_edges:
+            style = styles_map.get(sid) or {}
+            bc = style.get("base_color") or (0.55, 0.60, 0.68, 1.0)
+            op = float(style.get("opacity", 0.45))
+            edge_mat = _create_principled_material(
+                f"Mat_PolyEdge_{sid}",
+                base_color=(0.35 * float(bc[0]), 0.35 * float(bc[1]), 0.35 * float(bc[2]), 1.0),
+                metallic=0.15,
+                roughness=0.25,
+                coat_weight=0.2,
+                coat_roughness=0.08,
+                alpha=min(1.0, op + 0.35),
+            )
+            emesh = bpy.data.meshes.new(f"Mesh_PolyhedraEdges_{sid}")
+            edge_bm.to_mesh(emesh)
+            emesh.materials.append(edge_mat)
+            eobj = bpy.data.objects.new(f"PolyhedraEdges_{sid}", emesh)
+            col.objects.link(eobj)
+        edge_bm.free()
 
 
 def _build_unit_cell(
@@ -3023,9 +3311,10 @@ def run_blender_stage(argv: list[str]) -> None:
     _setup_world(scene, bg, env_strength=float(lighting.get("env_strength", 1.15)))
 
     element_styles = data["element_styles"]
+    styles_map = data.get("style_table") or element_styles
     bbox_radius = float(data["bbox_radius"])
     bond_radius = float(data.get("bond_radius", BOND_RADIUS))
-    materials = _build_materials(element_styles)
+    materials = _build_materials(styles_map)
 
     view_dir = data.get("view_dir") or (0.0, 0.0, 1.0)
     projection = data.get("projection") or "orthographic"
@@ -3039,8 +3328,9 @@ def run_blender_stage(argv: list[str]) -> None:
 
     if not is_traj:
         frame_data = frames[0]
-        _build_atoms(frame_data["atoms"], element_styles, materials, root_col, templates=atom_templates)
+        _build_atoms(frame_data["atoms"], styles_map, materials, root_col, templates=atom_templates)
         _build_bonds(frame_data["atoms"], frame_data["bonds"], materials, root_col, bond_radius=bond_radius)
+        _build_polyhedra(frame_data.get("polyhedra") or [], styles_map, materials, root_col)
         if not args.no_unit_cell and frame_data["cell_corners"]:
             _build_unit_cell(frame_data["cell_corners"], frame_data["cell_edges"], bbox_radius, materials, root_col)
 
@@ -3064,11 +3354,13 @@ def run_blender_stage(argv: list[str]) -> None:
         keep_meshes = set(atom_templates.values())
         _clear_collection_hierarchy("Atoms", keep_meshes=keep_meshes)
         _clear_collection_hierarchy("Bonds")
+        _clear_collection_hierarchy("Polyhedra")
         _clear_collection_hierarchy("UnitCell")
         _remove_lineart_objects()
 
-        _build_atoms(frame_data["atoms"], element_styles, materials, root_col, templates=atom_templates)
+        _build_atoms(frame_data["atoms"], styles_map, materials, root_col, templates=atom_templates)
         _build_bonds(frame_data["atoms"], frame_data["bonds"], materials, root_col, bond_radius=bond_radius)
+        _build_polyhedra(frame_data.get("polyhedra") or [], styles_map, materials, root_col)
         if not args.no_unit_cell and frame_data["cell_corners"]:
             _build_unit_cell(frame_data["cell_corners"], frame_data["cell_edges"], bbox_radius, materials, root_col)
 
@@ -3170,6 +3462,18 @@ if typer is not None:
         atom_color: Annotated[
             Optional[list[str]],
             typer.Option("--atom-color", metavar="EL=COLOR", help="Override an individual element's colour (repeatable, e.g., --atom-color Zn=#2563eb)."),
+        ] = None,
+        select: Annotated[
+            Optional[list[str]],
+            typer.Option("--select", metavar="SPEC", help="Per-group selection override: 'QUERY: rep=wire, material=glass, color=blue, atom_scale=1.2, opacity=0.6' (repeatable)."),
+        ] = None,
+        ask: Annotated[
+            Optional[str],
+            typer.Option("--ask", "--agent", help="Natural-language selection/styling instruction (e.g., \"water wire, the rest ball and stick\")."),
+        ] = None,
+        agent_backend: Annotated[
+            Optional[str],
+            typer.Option("--agent-backend", help="Selection agent backend: auto (default), local, agy, gemini-cli, claude-cli, codex-cli, custom-cmd, custom-url, gemini-api, openai-api, ollama."),
         ] = None,
         list_presets: Annotated[
             bool,
@@ -3396,12 +3700,33 @@ if typer is not None:
                 if val is not None:
                     merged[key] = val
 
+            if ui_theme is not None:
+                merged["ui_theme"] = ui_theme
+
             # Merge CLI --atom-color entries on top of config atom_color entries
             if atom_color is not None:
                 base_colors = _coerce_atom_color_dict(merged.get("atom_color"))
                 cli_colors = _coerce_atom_color_dict(atom_color)
                 base_colors.update(cli_colors)
                 merged["atom_color"] = base_colors
+
+            # Merge CLI --select and --ask/--agent selection rules
+            if select is not None or ask is not None:
+                from render_atoms.selections import parse_agent_instruction, parse_cli_select_spec
+
+                sel_rules: list[Any] = list(merged.get("selections") or [])
+                if select is not None:
+                    for spec in select:
+                        sel_rules.append(parse_cli_select_spec(spec))
+                if ask is not None and ask.strip():
+                    parsed_agent = parse_agent_instruction(
+                        ask.strip(),
+                        ctx=None,
+                        allow_llm=True,
+                        backend=agent_backend,
+                    )
+                    sel_rules.extend(parsed_agent["rules"])
+                merged["selections"] = sel_rules
 
             cfg = RenderConfig.model_validate(merged)
 

@@ -116,7 +116,13 @@ def _resolve_preview_frame_index(frame_spec: Optional[str]) -> str:
     return "0"
 
 
-def _apply_pbr_material(prop, srgb_rgb: tuple[float, float, float], style: dict[str, Any], preset: str) -> None:
+def _apply_pbr_material(
+    prop,
+    srgb_rgb: tuple[float, float, float],
+    style: dict[str, Any],
+    preset: str,
+    opacity: float = 1.0,
+) -> None:
     """Apply VTK 9.x PBR material driven directly by render_atoms.py element_styles."""
     prop.SetInterpolationToPBR()
     prop.SetColor(*srgb_rgb)
@@ -124,13 +130,14 @@ def _apply_pbr_material(prop, srgb_rgb: tuple[float, float, float], style: dict[
     prop.SetRoughness(max(0.10, min(1.0, float(style.get("roughness", 0.12)))))
     prop.SetCoatStrength(max(0.0, min(1.0, float(style.get("coat_weight", 0.0)))))
     prop.SetCoatRoughness(max(0.08, min(1.0, float(style.get("coat_roughness", 0.08)))))
+    op = max(0.0, min(1.0, float(opacity)))
     if preset.strip().lower() == "glass" or style.get("shader") == "glass":
-        prop.SetOpacity(0.58)
+        prop.SetOpacity(0.58 * op)
     else:
-        prop.SetOpacity(1.0)
+        prop.SetOpacity(op)
 
 
-def _apply_plain_material(prop, srgb_rgb: tuple[float, float, float]) -> None:
+def _apply_plain_material(prop, srgb_rgb: tuple[float, float, float], opacity: float = 1.0) -> None:
     """Clean low-glare diffuse shading when material reflection is disabled."""
     prop.SetInterpolationToPhong()
     prop.SetColor(*srgb_rgb)
@@ -139,7 +146,7 @@ def _apply_plain_material(prop, srgb_rgb: tuple[float, float, float]) -> None:
     prop.SetSpecular(0.08)
     prop.SetSpecularPower(10.0)
     prop.SetSpecularColor(1.0, 1.0, 1.0)
-    prop.SetOpacity(1.0)
+    prop.SetOpacity(max(0.0, min(1.0, float(opacity))))
 
 
 def _build_studio_ibl_texture(scale: float = 1.0) -> vtkTexture:
@@ -214,6 +221,67 @@ def _make_tube_actor(
 
     mapper = vtkPolyDataMapper()
     mapper.SetInputConnection(tube.GetOutputPort())
+    mapper.ScalarVisibilityOff()
+
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    return actor
+
+
+def _make_polyhedra_face_actor(poly_list: list[dict[str, Any]]) -> Optional[vtkActor]:
+    """Build a flat-faceted vtkPolyData actor from resolved coordination polyhedra."""
+    pts_out: list[list[float]] = []
+    norms_out: list[list[float]] = []
+    for poly in poly_list:
+        verts = poly.get("vertices") or []
+        faces = poly.get("faces") or []
+        if len(verts) < 3 or not faces:
+            continue
+        v_arr = np.asarray(verts, dtype=np.float64)
+        for tri in faces:
+            if len(tri) != 3:
+                continue
+            p0 = v_arr[int(tri[0])]
+            p1 = v_arr[int(tri[1])]
+            p2 = v_arr[int(tri[2])]
+            n = np.cross(p1 - p0, p2 - p0)
+            nn = float(np.linalg.norm(n))
+            if nn < 1e-9:
+                continue
+            n_unit = (n / nn).tolist()
+            pts_out.append(p0.tolist())
+            pts_out.append(p1.tolist())
+            pts_out.append(p2.tolist())
+            norms_out.append(n_unit)
+            norms_out.append(n_unit)
+            norms_out.append(n_unit)
+
+    n_verts = len(pts_out)
+    if n_verts == 0:
+        return None
+    n_tris = n_verts // 3
+
+    vtk_pts = vtkPoints()
+    vtk_pts.SetData(numpy_to_vtk(np.asarray(pts_out, dtype=np.float64), deep=True))
+
+    conn = np.empty((n_tris, 4), dtype=np.int64)
+    conn[:, 0] = 3
+    idx = np.arange(n_verts, dtype=np.int64).reshape(n_tris, 3)
+    conn[:, 1:] = idx
+    cells = vtkCellArray()
+    cells.SetCells(n_tris, numpy_to_vtkIdTypeArray(conn.ravel(), deep=True))
+
+    normals_arr = numpy_to_vtk(np.asarray(norms_out, dtype=np.float32), deep=True, array_type=VTK_FLOAT)
+    normals_arr.SetNumberOfComponents(3)
+    normals_arr.SetName("Normals")
+
+    pd = vtkPolyData()
+    pd.SetPoints(vtk_pts)
+    pd.SetPolys(cells)
+    pd.GetPointData().SetNormals(normals_arr)
+
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputData(pd)
     mapper.ScalarVisibilityOff()
 
     actor = vtkActor()
@@ -458,6 +526,8 @@ class VtkStructureRenderer:
             "has_cell": rf["has_cell"],
             "atoms": [{"symbol": sym, "pos": [float(c) for c in pos]} for sym, pos in zip(syms, pos_arr)],
             "bonds": bonds,
+            "home_indices": list(home_indices),
+            "n_home": int(rf["n_home"]),
             "cell_corners": [[float(c) for c in pt] for pt in cell_corners],
             "cell_edges": cell_edges,
             "bbox_radius": frame_bbox_r,
@@ -477,6 +547,7 @@ class VtkStructureRenderer:
         reflect_materials: bool = True,
     ) -> None:
         atom_overrides_items = tuple(sorted(cfg.atom_color.items()))
+        sel_key = tuple(tuple(sorted(r.model_dump().items())) for r in cfg.selections)
         actors_key = (
             traj_key,
             frame_key,
@@ -484,6 +555,7 @@ class VtkStructureRenderer:
             cfg.material,
             cfg.representation,
             atom_overrides_items,
+            sel_key,
             bool(cfg.unit_cell),
             bool(reflect_materials),
         )
@@ -501,23 +573,6 @@ class VtkStructureRenderer:
         atom_color_overrides = rm._parse_atom_color_overrides(
             [f"{el}={col}" for el, col in cfg.atom_color.items()]
         )
-        element_styles = rm._build_element_styles(
-            symbols,
-            color_scheme=cfg.color_scheme,
-            material_preset=cfg.material,
-            atom_color_overrides=atom_color_overrides,
-            representation=cfg.representation,
-        )
-        self._max_atom_radius = max(
-            (float(s["radius"]) for s in element_styles.values()),
-            default=1.5,
-        )
-        bond_radius = rm._representation_bond_radius(cfg.representation)
-
-        # Group atoms by element
-        atoms_by_el: dict[str, list[list[float]]] = {}
-        for a in atoms:
-            atoms_by_el.setdefault(a["symbol"], []).append(a["pos"])
 
         # Slightly lower sphere tessellation for very large MOFs keeps dragging silky-smooth
         n_atoms = len(atoms)
@@ -528,52 +583,203 @@ class VtkStructureRenderer:
         else:
             theta_res, phi_res, tube_sides = 24, 16, 12
 
-        for sym, pos_list in sorted(atoms_by_el.items()):
-            style = element_styles[sym]
-            actor = _make_sphere_glyph_actor(
-                pos_list,
-                radius=float(style["radius"]),
-                theta_res=theta_res,
-                phi_res=phi_res,
+        if cfg.selections:
+            from render_atoms.selections import resolve_frame_styles
+
+            resolved = resolve_frame_styles(
+                atoms=atoms,
+                bonds=bonds,
+                home_indices=frame.get("home_indices", list(range(len(atoms)))),
+                n_home=int(frame.get("n_home", len(atoms))),
+                base_color_scheme=cfg.color_scheme,
+                base_material=cfg.material,
+                base_representation=cfg.representation,
+                base_atom_color_overrides=atom_color_overrides,
+                selections=list(cfg.selections),
+                non_metals=rm.NON_METALS,
             )
-            if actor is None:
-                continue
-            bc = style["base_color"]
-            srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
-            if reflect_materials:
-                _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
+            style_table = resolved["style_table"]
+            vis_atoms = resolved["atoms"]
+            vis_bonds = resolved["bonds"]
+            self._max_atom_radius = float(resolved["max_radius"])
+            has_transparency = bool(resolved["has_transparency"])
+            if has_transparency:
+                self._renderer.SetUseDepthPeeling(True)
+                self._renderer.SetMaximumNumberOfPeels(8)
             else:
-                _apply_plain_material(actor.GetProperty(), srgb)
-            self._renderer.AddActor(actor)
-            self._actors.append(actor)
+                self._renderer.SetUseDepthPeeling(False)
 
-        # Group two-tone half-bonds by element (skip for bondless representations like CPK/covalent)
-        if bond_radius > 0.0:
-            bonds_by_el: dict[str, list[tuple[list[float], list[float]]]] = {}
-            for b in bonds:
-                pi = atoms[b["i"]]["pos"]
-                pj = atoms[b["j"]]["pos"]
-                mid = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])]
-                bonds_by_el.setdefault(b["sym_i"], []).append((pi, mid))
-                bonds_by_el.setdefault(b["sym_j"], []).append((mid, pj))
+            atoms_by_style: dict[str, list[list[float]]] = {}
+            for a in vis_atoms:
+                atoms_by_style.setdefault(a["style_id"], []).append(a["pos"])
 
-            for sym, segs in sorted(bonds_by_el.items()):
-                actor = _make_tube_actor(segs, radius=bond_radius, sides=tube_sides)
+            for sid, pos_list in sorted(atoms_by_style.items()):
+                style = style_table[sid]
+                actor = _make_sphere_glyph_actor(
+                    pos_list,
+                    radius=float(style["radius"]),
+                    theta_res=theta_res,
+                    phi_res=phi_res,
+                )
                 if actor is None:
                     continue
-                style = element_styles.get(sym)
+                bc = style["base_color"]
+                srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+                op = float(style.get("opacity", 1.0))
+                mat_preset = str(style.get("material_preset", cfg.material))
+                if reflect_materials:
+                    _apply_pbr_material(actor.GetProperty(), srgb, style, mat_preset, opacity=op)
+                else:
+                    _apply_plain_material(actor.GetProperty(), srgb, opacity=op)
+                self._renderer.AddActor(actor)
+                self._actors.append(actor)
+
+            bonds_by_style_rad: dict[tuple[str, float], list[tuple[list[float], list[float]]]] = {}
+            for b in vis_bonds:
+                pi = vis_atoms[b["i"]]["pos"]
+                pj = vis_atoms[b["j"]]["pos"]
+                mid = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])]
+                ri = float(b["rad_i"])
+                rj = float(b["rad_j"])
+                if ri > 0.0:
+                    bonds_by_style_rad.setdefault((b["style_i"], round(ri, 4)), []).append((pi, mid))
+                if rj > 0.0:
+                    bonds_by_style_rad.setdefault((b["style_j"], round(rj, 4)), []).append((mid, pj))
+
+            for (sid, rad), segs in sorted(bonds_by_style_rad.items()):
+                actor = _make_tube_actor(segs, radius=rad, sides=tube_sides)
+                if actor is None:
+                    continue
+                style = style_table.get(sid)
                 if style is not None:
                     bc = style["base_color"]
                     srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+                    op = float(style.get("opacity", 1.0))
+                    mat_preset = str(style.get("material_preset", cfg.material))
                 else:
                     srgb = (0.55, 0.60, 0.68)
+                    op = 1.0
+                    mat_preset = cfg.material
                     style = {"metallic": 0.45, "roughness": 0.14, "coat_weight": 0.70, "coat_roughness": 0.04, "shader": "principled"}
+                if reflect_materials:
+                    _apply_pbr_material(actor.GetProperty(), srgb, style, mat_preset, opacity=op)
+                else:
+                    _apply_plain_material(actor.GetProperty(), srgb, opacity=op)
+                self._renderer.AddActor(actor)
+                self._actors.append(actor)
+
+            # Group coordination polyhedra faces & sharp edges by style_id
+            polyhedra_list = resolved.get("polyhedra") or []
+            if polyhedra_list:
+                polys_by_style: dict[str, list[dict[str, Any]]] = {}
+                for p in polyhedra_list:
+                    polys_by_style.setdefault(str(p["style_id"]), []).append(p)
+                for sid, plist in sorted(polys_by_style.items()):
+                    style = style_table.get(sid)
+                    if style is not None:
+                        bc = style["base_color"]
+                        srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+                        op = float(style.get("opacity", 0.45))
+                        mat_preset = str(style.get("material_preset", cfg.material))
+                    else:
+                        srgb = (0.55, 0.60, 0.68)
+                        op = 0.45
+                        mat_preset = cfg.material
+                        style = {"metallic": 0.10, "roughness": 0.25, "coat_weight": 0.35, "coat_roughness": 0.08, "shader": "principled"}
+                    face_actor = _make_polyhedra_face_actor(plist)
+                    if face_actor is not None:
+                        if reflect_materials:
+                            _apply_pbr_material(face_actor.GetProperty(), srgb, style, mat_preset, opacity=op)
+                        else:
+                            _apply_plain_material(face_actor.GetProperty(), srgb, opacity=op)
+                        self._renderer.AddActor(face_actor)
+                        self._actors.append(face_actor)
+
+                    edge_segs: list[tuple[list[float], list[float]]] = []
+                    for p in plist:
+                        if p.get("show_edges", True):
+                            verts = p.get("vertices") or []
+                            for edge in p.get("edges") or []:
+                                if len(edge) == 2:
+                                    edge_segs.append((verts[edge[0]], verts[edge[1]]))
+                    if edge_segs:
+                        edge_actor = _make_tube_actor(edge_segs, radius=0.025, sides=6)
+                        if edge_actor is not None:
+                            edge_srgb = (0.32 * srgb[0], 0.32 * srgb[1], 0.32 * srgb[2])
+                            edge_op = min(1.0, op + 0.35)
+                            edge_style = {"metallic": 0.15, "roughness": 0.28, "coat_weight": 0.20, "coat_roughness": 0.08, "shader": "principled"}
+                            if reflect_materials:
+                                _apply_pbr_material(edge_actor.GetProperty(), edge_srgb, edge_style, "satin", opacity=edge_op)
+                            else:
+                                _apply_plain_material(edge_actor.GetProperty(), edge_srgb, opacity=edge_op)
+                            self._renderer.AddActor(edge_actor)
+                            self._actors.append(edge_actor)
+        else:
+            self._renderer.SetUseDepthPeeling(False)
+            element_styles = rm._build_element_styles(
+                symbols,
+                color_scheme=cfg.color_scheme,
+                material_preset=cfg.material,
+                atom_color_overrides=atom_color_overrides,
+                representation=cfg.representation,
+            )
+            self._max_atom_radius = max(
+                (float(s["radius"]) for s in element_styles.values()),
+                default=1.5,
+            )
+            bond_radius = rm._representation_bond_radius(cfg.representation)
+
+            # Group atoms by element
+            atoms_by_el: dict[str, list[list[float]]] = {}
+            for a in atoms:
+                atoms_by_el.setdefault(a["symbol"], []).append(a["pos"])
+
+            for sym, pos_list in sorted(atoms_by_el.items()):
+                style = element_styles[sym]
+                actor = _make_sphere_glyph_actor(
+                    pos_list,
+                    radius=float(style["radius"]),
+                    theta_res=theta_res,
+                    phi_res=phi_res,
+                )
+                if actor is None:
+                    continue
+                bc = style["base_color"]
+                srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
                 if reflect_materials:
                     _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
                 else:
                     _apply_plain_material(actor.GetProperty(), srgb)
                 self._renderer.AddActor(actor)
                 self._actors.append(actor)
+
+            # Group two-tone half-bonds by element (skip for bondless representations like CPK/covalent)
+            if bond_radius > 0.0:
+                bonds_by_el: dict[str, list[tuple[list[float], list[float]]]] = {}
+                for b in bonds:
+                    pi = atoms[b["i"]]["pos"]
+                    pj = atoms[b["j"]]["pos"]
+                    mid = [0.5 * (pi[0] + pj[0]), 0.5 * (pi[1] + pj[1]), 0.5 * (pi[2] + pj[2])]
+                    bonds_by_el.setdefault(b["sym_i"], []).append((pi, mid))
+                    bonds_by_el.setdefault(b["sym_j"], []).append((mid, pj))
+
+                for sym, segs in sorted(bonds_by_el.items()):
+                    actor = _make_tube_actor(segs, radius=bond_radius, sides=tube_sides)
+                    if actor is None:
+                        continue
+                    style = element_styles.get(sym)
+                    if style is not None:
+                        bc = style["base_color"]
+                        srgb = _linear_rgb_to_srgb((bc[0], bc[1], bc[2]))
+                    else:
+                        srgb = (0.55, 0.60, 0.68)
+                        style = {"metallic": 0.45, "roughness": 0.14, "coat_weight": 0.70, "coat_roughness": 0.04, "shader": "principled"}
+                    if reflect_materials:
+                        _apply_pbr_material(actor.GetProperty(), srgb, style, cfg.material)
+                    else:
+                        _apply_plain_material(actor.GetProperty(), srgb)
+                    self._renderer.AddActor(actor)
+                    self._actors.append(actor)
 
         # Unit cell wireframe matching render_atoms._build_unit_cell
         corners = frame["cell_corners"]

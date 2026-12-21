@@ -8,6 +8,7 @@ Usage:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -23,7 +24,7 @@ from typing import Any, Optional
 import numpy as np
 
 try:
-    from PySide6.QtCore import Property, QObject, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, Slot
+    from PySide6.QtCore import Property, QObject, QProcess, QProcessEnvironment, QThread, QTimer, QUrl, Signal, Slot
     from PySide6.QtGui import QColor, QGuiApplication, QPalette
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuickControls2 import QQuickStyle
@@ -39,6 +40,47 @@ from .vtk_preview import VTK_AVAILABLE, VtkImageProvider, VtkStructureRenderer
 
 PKG_DIR = Path(__file__).resolve().parent
 QML_FILE = PKG_DIR / "gui.qml"
+
+
+def _user_gui_config_path() -> Path:
+    override = os.environ.get("RENDER_ATOMS_GUI_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "render_atoms" / "config.json"
+
+
+def _load_user_gui_config() -> dict[str, Any]:
+    path = _user_gui_config_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_user_gui_config(updates: dict[str, Any]) -> None:
+    path = _user_gui_config_path()
+    data = _load_user_gui_config()
+    data.update(updates)
+    tmp_path: Optional[Path] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _parse_optional_float(value: str, label: str) -> Optional[float]:
@@ -653,6 +695,49 @@ class _VtkRenderWorker(QObject):
                 renderer.close()
 
 
+class _AgentParseWorker(QThread):
+    """Background worker for invoking CLI agents (e.g. agy) or HTTP LLM backends."""
+
+    parseFinished = Signal(dict)
+
+    def __init__(
+        self,
+        instruction: str,
+        backend: str,
+        ctx: Any,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._instruction = instruction
+        self._backend = backend
+        self._ctx = ctx
+
+    def run(self) -> None:
+        try:
+            from render_atoms.selections import parse_agent_instruction
+
+            res = parse_agent_instruction(
+                self._instruction,
+                ctx=self._ctx,
+                allow_llm=True,
+                backend=self._backend,
+            )
+            validated = RenderController._coerce_selection_rules(res["rules"])
+            self.parseFinished.emit({
+                "ok": True,
+                "source": str(res["source"]),
+                "rules": [RenderController._rule_to_ui_dict(r) for r in validated],
+                "error": "",
+            })
+        except Exception as exc:
+            self.parseFinished.emit({
+                "ok": False,
+                "source": "",
+                "rules": [],
+                "error": str(exc),
+            })
+
+
 class RenderController(QObject):
     """QObject bridge between gui.qml and render_atoms.core."""
 
@@ -736,6 +821,10 @@ class RenderController(QObject):
     cliCommandChanged = Signal()
     activePresetChanged = Signal()
     uiThemeChanged = Signal()
+    selectionsChanged = Signal()
+    agentBackendChanged = Signal()
+    isParsingAgentChanged = Signal()
+    agentParseCompleted = Signal("QVariantMap")
 
     def __init__(
         self,
@@ -746,9 +835,21 @@ class RenderController(QObject):
     ) -> None:
         super().__init__(parent)
         self._defaults = rm.RenderConfig()
-        raw_theme = ui_theme if ui_theme is not None else os.environ.get("RENDER_ATOMS_UI_THEME", "light")
+        raw_theme: Any = ui_theme
+        if raw_theme is None and initial_config is not None and initial_config.ui_theme:
+            raw_theme = initial_config.ui_theme
+        if raw_theme is None:
+            env_theme = os.environ.get("RENDER_ATOMS_UI_THEME", "").strip()
+            if env_theme:
+                raw_theme = env_theme
+        if raw_theme is None:
+            saved_theme = _load_user_gui_config().get("ui_theme")
+            if isinstance(saved_theme, str) and saved_theme.strip():
+                raw_theme = saved_theme.strip()
+        if raw_theme is None:
+            raw_theme = "light"
         try:
-            self._ui_theme = _resolve_ui_theme(raw_theme)
+            self._ui_theme = _resolve_ui_theme(str(raw_theme))
         except ValueError:
             self._ui_theme = "light"
         self._process: Optional[QProcess] = None
@@ -766,6 +867,19 @@ class RenderController(QObject):
             self._vtk_worker.frameReady.connect(self._on_vtk_frame_ready)
             self._vtk_worker.frameFailed.connect(self._on_vtk_frame_failed)
         self._custom_lights: list[rm.LightConfig] = []
+        self._selections: list[rm.SelectionRule] = []
+        self._sel_ctx_key: Optional[tuple[Any, ...]] = None
+        self._sel_ctx: Any = None
+        from render_atoms.selections import detect_agent_backends
+
+        self._agent_backends_info: list[dict[str, Any]] = detect_agent_backends()
+        self._available_agent_backends: list[str] = [
+            b["id"] for b in self._agent_backends_info if b["available"]
+        ]
+        env_backend = os.environ.get("RENDER_ATOMS_AGENT_BACKEND", "auto").strip().lower() or "auto"
+        self._agent_backend: str = env_backend if env_backend in self._available_agent_backends else "auto"
+        self._is_parsing_agent: bool = False
+        self._agent_worker: Optional[_AgentParseWorker] = None
         self._blender_exe: Optional[str] = None
         self._ffmpeg_exe: Optional[str] = None
         self._frames_dir: str = ""
@@ -862,6 +976,7 @@ class RenderController(QObject):
             return
         self._ui_theme = resolved
         _apply_qt_theme_palette(resolved)
+        _save_user_gui_config({"ui_theme": resolved})
         self.uiThemeChanged.emit()
 
     @Property(str, lambda self: self._ui_theme, _set_ui_theme, notify=uiThemeChanged)
@@ -889,6 +1004,45 @@ class RenderController(QObject):
         return list(rm.REPRESENTATION_STYLES)
 
     @Property("QStringList", constant=True)
+    def selectionRepresentationStyles(self) -> list[str]:
+        return ["", *rm.SELECTION_REPRESENTATION_STYLES]
+
+    @Property("QStringList", constant=True)
+    def selectionMaterialStyles(self) -> list[str]:
+        return ["", *rm.MATERIAL_PRESETS]
+
+    @Property("QStringList", constant=True)
+    def selectionColorSchemes(self) -> list[str]:
+        return ["", *rm.COLOR_SCHEMES]
+
+    @Property("QVariantList", notify=selectionsChanged)
+    def selectionsModel(self) -> list[dict[str, Any]]:
+        return [self._rule_to_ui_dict(r) for r in self._selections]
+
+    @Property(int, notify=selectionsChanged)
+    def selectionCount(self) -> int:
+        return sum(1 for r in self._selections if r.enabled)
+
+    @Property("QStringList", constant=True)
+    def agentBackends(self) -> list[str]:
+        return list(self._available_agent_backends)
+
+    def _get_agent_backend(self) -> str:
+        return self._agent_backend
+
+    def _set_agent_backend(self, value: str) -> None:
+        v = str(value).strip().lower()
+        if v and v != self._agent_backend:
+            self._agent_backend = v
+            self.agentBackendChanged.emit()
+
+    agentBackend = Property(str, _get_agent_backend, _set_agent_backend, notify=agentBackendChanged)
+
+    @Property(bool, notify=isParsingAgentChanged)
+    def isParsingAgent(self) -> bool:
+        return self._is_parsing_agent
+
+    @Property("QStringList", constant=True)
     def projectionModes(self) -> list[str]:
         return ["orthographic", "perspective"]
 
@@ -900,6 +1054,171 @@ class RenderController(QObject):
 
     def _sync_rot_mat(self) -> None:
         self._rot_mat = rm._rotation_matrix_xyz(self._rx, self._ry, self._rz)
+
+    @staticmethod
+    def _rule_to_ui_dict(r: rm.SelectionRule) -> dict[str, Any]:
+        return {
+            "query": str(r.query),
+            "representation": r.representation or "",
+            "material": r.material or "",
+            "color": r.color or "",
+            "color_scheme": r.color_scheme or "",
+            "atom_scale": "" if r.atom_scale is None else _fmt_num(r.atom_scale),
+            "bond_scale": "" if r.bond_scale is None else _fmt_num(r.bond_scale),
+            "opacity": "" if r.opacity is None else _fmt_num(r.opacity),
+            "polyhedron": r.polyhedron is True,
+            "polyhedron_opacity": "" if r.polyhedron_opacity is None else _fmt_num(r.polyhedron_opacity),
+            "polyhedron_edges": True if r.polyhedron_edges is None else bool(r.polyhedron_edges),
+            "enabled": bool(r.enabled),
+            "name": str(r.name or ""),
+        }
+
+    @staticmethod
+    def _coerce_selection_rules(raw_list: Any) -> list[rm.SelectionRule]:
+        if raw_list is None:
+            return []
+        out: list[rm.SelectionRule] = []
+        for idx, item in enumerate(raw_list):
+            if isinstance(item, rm.SelectionRule):
+                out.append(item)
+                continue
+            if not isinstance(item, dict):
+                raise ValueError(f"Selection rule #{idx + 1} must be a mapping.")
+            q = str(item.get("query", "")).strip()
+            if not q:
+                raise ValueError(f"Selection rule #{idx + 1} has an empty query.")
+
+            def _opt_txt(k: str) -> Optional[str]:
+                v = item.get(k)
+                if v is None:
+                    return None
+                s = str(v).strip()
+                return s if s else None
+
+            def _opt_flt(k: str, label: str) -> Optional[float]:
+                v = item.get(k)
+                if v is None:
+                    return None
+                if isinstance(v, str):
+                    s = v.strip()
+                    if not s:
+                        return None
+                    try:
+                        return float(s)
+                    except ValueError as exc:
+                        raise ValueError(f"Rule #{idx + 1} {label} must be a number (got {v!r}).") from exc
+                return float(v)
+
+            raw_poly = item.get("polyhedron")
+            if raw_poly is True:
+                poly_val: Optional[bool] = True
+            elif raw_poly is False:
+                # Only preserve explicit False if nothing else implies unset
+                poly_val = None
+            else:
+                poly_val = None
+
+            raw_edges = item.get("polyhedron_edges")
+            if poly_val is True and raw_edges is False:
+                edges_val: Optional[bool] = False
+            else:
+                edges_val = None
+
+            payload: dict[str, Any] = {
+                "query": q,
+                "representation": _opt_txt("representation"),
+                "material": _opt_txt("material"),
+                "color": _opt_txt("color"),
+                "color_scheme": _opt_txt("color_scheme"),
+                "atom_scale": _opt_flt("atom_scale", "atom scale"),
+                "bond_scale": _opt_flt("bond_scale", "bond scale"),
+                "opacity": _opt_flt("opacity", "opacity"),
+                "polyhedron": poly_val,
+                "polyhedron_opacity": _opt_flt("polyhedron_opacity", "polyhedron opacity") if poly_val is True else None,
+                "polyhedron_edges": edges_val,
+                "enabled": bool(item.get("enabled", True)),
+                "name": str(item.get("name", "") or "").strip(),
+            }
+            out.append(rm.SelectionRule.model_validate(payload))
+        return out
+
+    def _get_selection_context(self) -> Any:
+        input_str = self._input_file.strip()
+        if not input_str:
+            return None
+        path = Path(input_str).expanduser().resolve()
+        if not path.is_file():
+            return None
+        mtime = path.stat().st_mtime_ns
+        frame_spec = self._frame_spec.strip()
+        repeat = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
+        repeat_opt = None if repeat == (1, 1, 1) else repeat
+        key = (
+            str(path),
+            mtime,
+            frame_spec,
+            int(self._current_frame),
+            repeat_opt,
+            round(float(self._bond_scale), 4),
+            str(self._boundary),
+        )
+        if key == self._sel_ctx_key and self._sel_ctx is not None:
+            return self._sel_ctx
+
+        from ase.io import read as ase_read
+        from render_atoms.selections import build_selection_context
+
+        ase_index = rm._parse_frame_index(frame_spec or None)
+        loaded = ase_read(str(path), index=ase_index)
+        atoms_list = loaded if isinstance(loaded, list) else [loaded]
+        if not atoms_list:
+            return None
+        idx = max(0, min(int(self._current_frame), len(atoms_list) - 1))
+        rf = rm._extract_frame_raw(
+            atoms_list[idx],
+            repeat=repeat_opt,
+            bond_scale=float(self._bond_scale),
+            boundary_mode=self._boundary,
+        )
+        pos_arr = rf["raw_pos"]
+        syms = rf["symbols"]
+        cut_arr = rf["cutoffs"]
+        home_indices = rf["home_indices"]
+        metal_has_ligand = rf["metal_has_ligand"]
+        n_expanded = len(syms)
+        bonds: list[dict[str, Any]] = []
+        if n_expanded > 1:
+            max_cut = float(2.0 * cut_arr.max())
+            try:
+                from scipy.spatial import cKDTree
+
+                candidate_pairs = sorted(cKDTree(pos_arr).query_pairs(r=max_cut))
+            except Exception:
+                diff = pos_arr[:, None, :] - pos_arr[None, :, :]
+                dist_mat = np.linalg.norm(diff, axis=-1)
+                upper = np.triu(np.ones((n_expanded, n_expanded), dtype=bool), k=1)
+                pi, pj = np.where(upper & (dist_mat > 1e-4) & (dist_mat <= max_cut))
+                candidate_pairs = list(zip(pi.tolist(), pj.tolist()))
+            for a, b in candidate_pairs:
+                dist = float(np.linalg.norm(pos_arr[a] - pos_arr[b]))
+                if dist <= 1e-4 or dist > float(cut_arr[a] + cut_arr[b]):
+                    continue
+                if syms[a] not in rm.NON_METALS and syms[b] not in rm.NON_METALS:
+                    if home_indices[a] in metal_has_ligand or home_indices[b] in metal_has_ligand:
+                        continue
+                bonds.append({"i": a, "j": b, "sym_i": syms[a], "sym_j": syms[b]})
+
+        ctx = build_selection_context(
+            symbols=syms,
+            positions=pos_arr,
+            home_indices=home_indices,
+            bonds=bonds,
+            n_home=int(rf["n_home"]),
+            non_metals=rm.NON_METALS,
+        )
+        self._sel_ctx_key = key
+        self._sel_ctx = ctx
+        return ctx
 
     def _set_attr(self, attr: str, value: Any, signal: Signal, update_cli: bool = True, live: bool = True) -> None:
         if getattr(self, attr) == value:
@@ -1061,6 +1380,11 @@ class RenderController(QObject):
         self._settle_timer.stop()
         self.pausePlayback()
         self.cancelRender()
+        if self._agent_worker is not None and self._agent_worker.isRunning():
+            self._agent_worker.quit()
+            if not self._agent_worker.wait(500):
+                self._agent_worker.terminate()
+                self._agent_worker.wait(500)
         if self._vtk_worker is not None:
             self._vtk_worker.shutdown()
 
@@ -1169,8 +1493,21 @@ class RenderController(QObject):
         self._rim_pos = _fmt_vec3(cfg.rim_pos)
         self._top_pos = _fmt_vec3(cfg.top_pos)
         self._custom_lights = list(cfg.lights)
+        self._selections = list(cfg.selections)
         self._blender_exe = cfg.blender
         self._ffmpeg_exe = cfg.ffmpeg
+
+        theme_changed = False
+        if cfg.ui_theme is not None:
+            try:
+                resolved_theme = _resolve_ui_theme(cfg.ui_theme)
+            except ValueError:
+                resolved_theme = self._ui_theme
+            if resolved_theme != self._ui_theme:
+                self._ui_theme = resolved_theme
+                _apply_qt_theme_palette(resolved_theme)
+                _save_user_gui_config({"ui_theme": resolved_theme})
+                theme_changed = True
 
         if emit:
             for sig in (
@@ -1225,8 +1562,11 @@ class RenderController(QObject):
                 self.fillPosChanged,
                 self.rimPosChanged,
                 self.topPosChanged,
+                self.selectionsChanged,
             ):
                 sig.emit()
+            if theme_changed:
+                self.uiThemeChanged.emit()
             self._refresh_cli_command(emit=True)
 
     def build_config(self) -> rm.RenderConfig:
@@ -1264,6 +1604,7 @@ class RenderController(QObject):
             "material": self._material,
             "representation": self._representation,
             "atom_color": atom_color_dict,
+            "selections": [r.model_dump() for r in self._selections],
             "bg_color": self._bg_color.strip(),
             "rotate": (0.0, 0.0, 0.0),
             "rx": float(self._rx),
@@ -1299,6 +1640,7 @@ class RenderController(QObject):
             "samples": int(self._samples),
             "blender": self._blender_exe,
             "ffmpeg": self._ffmpeg_exe,
+            "ui_theme": self._ui_theme,
         }
         return rm.RenderConfig.model_validate(payload)
 
@@ -1344,6 +1686,12 @@ class RenderController(QObject):
                     parts.extend(["--atom-color", f"{el}={col}"])
             except ValueError:
                 pass
+        if self._selections:
+            from render_atoms.selections import format_cli_select_spec
+
+            for rule in self._selections:
+                if rule.enabled:
+                    parts.extend(["--select", format_cli_select_spec(rule.model_dump())])
         if self._projection != d.projection:
             parts.extend(["--projection", self._projection])
         if abs(self._zoom - float(d.zoom)) > 1e-4:
@@ -1715,6 +2063,8 @@ class RenderController(QObject):
             "fillPos": ("_fill_pos", str, "fillPosChanged", True, True),
             "rimPos": ("_rim_pos", str, "rimPosChanged", True, True),
             "topPos": ("_top_pos", str, "topPosChanged", True, True),
+            # Selections
+            "selections": ("_selections", self._coerce_selection_rules, "selectionsChanged", True, True),
         }
 
         prev: dict[str, Any] = {}
@@ -1758,6 +2108,7 @@ class RenderController(QObject):
             self._sync_rot_mat()
         if "uiThemeChanged" in changed_signals:
             _apply_qt_theme_palette(self._ui_theme)
+            _save_user_gui_config({"ui_theme": self._ui_theme})
         for sig_name in changed_signals:
             getattr(self, sig_name).emit()
         if fps_changed and self._is_playing:
@@ -1768,6 +2119,124 @@ class RenderController(QObject):
         if live_dirty and self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=False)
         return True
+
+    @Slot(str, result="QVariantMap")
+    @Slot(str, str, result="QVariantMap")
+    def parseSelectionCommand(self, instruction: str, backend: str = "") -> dict[str, Any]:
+        """Parse a natural-language selection command using local parser, CLI agent, or LLM API."""
+        try:
+            from render_atoms.selections import parse_agent_instruction
+
+            ctx = None
+            try:
+                ctx = self._get_selection_context()
+            except Exception:
+                ctx = None
+            chosen = (backend or self._agent_backend or "auto").strip().lower()
+            res = parse_agent_instruction(instruction, ctx=ctx, allow_llm=True, backend=chosen)
+            validated = self._coerce_selection_rules(res["rules"])
+            return {
+                "ok": True,
+                "source": str(res["source"]),
+                "rules": [self._rule_to_ui_dict(r) for r in validated],
+                "error": "",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "source": "",
+                "rules": [],
+                "error": str(exc),
+            }
+
+    @Slot(dict)
+    def _on_agent_parse_finished(self, result: dict[str, Any]) -> None:
+        self._is_parsing_agent = False
+        self.isParsingAgentChanged.emit()
+        self._agent_worker = None
+        self.agentParseCompleted.emit(result)
+
+    @Slot(str)
+    @Slot(str, str)
+    def requestAgentParse(self, instruction: str, backend: str = "") -> None:
+        """Parse locally when possible (instant) or dispatch an external agent on a QThread."""
+        text = str(instruction).strip()
+        if not text:
+            self.agentParseCompleted.emit({
+                "ok": False,
+                "source": "",
+                "rules": [],
+                "error": "Enter a selection instruction first.",
+            })
+            return
+
+        if self._is_parsing_agent:
+            return
+
+        chosen = (backend or self._agent_backend or "auto").strip().lower()
+        if chosen in self._available_agent_backends and chosen != self._agent_backend:
+            self._agent_backend = chosen
+            self.agentBackendChanged.emit()
+
+        # Instant synchronous path for local parser (or auto when local succeeds)
+        if chosen in ("local", "auto"):
+            try:
+                from render_atoms.selections import parse_agent_instruction
+
+                res = parse_agent_instruction(text, ctx=None, allow_llm=False, backend="local")
+                validated = self._coerce_selection_rules(res["rules"])
+                self.agentParseCompleted.emit({
+                    "ok": True,
+                    "source": "local",
+                    "rules": [self._rule_to_ui_dict(r) for r in validated],
+                    "error": "",
+                })
+                return
+            except Exception as exc:
+                if chosen == "local":
+                    self.agentParseCompleted.emit({
+                        "ok": False,
+                        "source": "",
+                        "rules": [],
+                        "error": str(exc),
+                    })
+                    return
+
+        ctx = None
+        try:
+            ctx = self._get_selection_context()
+        except Exception:
+            ctx = None
+
+        self._is_parsing_agent = True
+        self.isParsingAgentChanged.emit()
+        worker = _AgentParseWorker(text, chosen, ctx, self)
+        worker.parseFinished.connect(self._on_agent_parse_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._agent_worker = worker
+        worker.start()
+
+    @Slot(str, result=str)
+    def previewSelectionMatch(self, query: str) -> str:
+        """Evaluate a selection query against the current frame and return a badge string."""
+        q = str(query).strip()
+        if not q:
+            return ""
+        try:
+            from render_atoms.selections import evaluate_selection, validate_query
+
+            validate_query(q)
+            ctx = self._get_selection_context()
+            if ctx is None:
+                return "valid"
+            matched = evaluate_selection(q, ctx)
+            n_total = len(matched)
+            if ctx.n_atoms > ctx.n_home:
+                n_home = sum(1 for i in matched if i < ctx.n_home)
+                return f"{n_total} atoms ({n_home} home)"
+            return f"{n_total} atom" if n_total == 1 else f"{n_total} atoms"
+        except Exception as exc:
+            return f"Invalid: {exc}"
 
     @Slot(int, int)
     def applyResolutionPreset(self, width: int, height: int) -> None:
