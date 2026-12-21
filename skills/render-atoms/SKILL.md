@@ -42,7 +42,7 @@ render-atoms examples/mofs/UiO66.cif --orientation 'c*' --preset publication --o
 render-atoms examples/mofs/MOF-5.cif --translate 1.5 -0.5 0.0 --export-only mof5.json
 
 # Per-group styling & coordination polyhedra
-render-atoms examples/mofs/UiO66-para-9H2O.cif \
+render-atoms examples/mofs/UiO66-para.cif \
   --select "framework: rep=wire" \
   --select "water: rep=ball+stick" \
   --select "metals: polyhedron=true, polyhedron_opacity=0.45, polyhedron_edges=true" \
