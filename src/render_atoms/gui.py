@@ -742,6 +742,56 @@ class _AgentParseWorker(QThread):
             })
 
 
+class _RecipeParseWorker(QThread):
+    """Background worker for compiling a recipe step via an external agent/LLM."""
+
+    parseFinished = Signal(dict)
+
+    def __init__(
+        self,
+        gen: int,
+        instruction: str,
+        backend: str,
+        current_cfg: rm.RenderConfig,
+        ctx: Any,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._gen = gen
+        self._instruction = instruction
+        self._backend = backend
+        self._current_cfg = current_cfg
+        self._ctx = ctx
+
+    def run(self) -> None:
+        try:
+            from render_atoms.recipe import compile_recipe_instruction
+
+            res = compile_recipe_instruction(
+                self._instruction,
+                self._current_cfg,
+                ctx=self._ctx,
+                backend=self._backend,
+                allow_llm=True,
+            )
+            step = res["step"]
+            self.parseFinished.emit({
+                "gen": self._gen,
+                "ok": True,
+                "source": str(res["source"]),
+                "step": RenderController._step_to_ui_dict(step),
+                "error": "",
+            })
+        except Exception as exc:
+            self.parseFinished.emit({
+                "gen": self._gen,
+                "ok": False,
+                "source": "",
+                "step": None,
+                "error": str(exc),
+            })
+
+
 class RenderController(QObject):
     """QObject bridge between gui.qml and render_atoms.core."""
 
@@ -833,12 +883,17 @@ class RenderController(QObject):
     agentBackendChanged = Signal()
     isParsingAgentChanged = Signal()
     agentParseCompleted = Signal("QVariantMap")
+    recipeStepsChanged = Signal()
+    isParsingRecipeChanged = Signal()
+    recipeParseCompleted = Signal("QVariantMap")
 
     def __init__(
         self,
         initial_config: Optional[rm.RenderConfig] = None,
         image_provider: Optional[VtkImageProvider] = None,
         ui_theme: Optional[str] = None,
+        initial_recipe_steps: Optional[list[dict[str, Any]]] = None,
+        initial_recipe_base_config: Optional[dict[str, Any]] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -890,6 +945,19 @@ class RenderController(QObject):
         self._agent_backend: str = env_backend if env_backend in self._available_agent_backends else "auto"
         self._is_parsing_agent: bool = False
         self._agent_worker: Optional[_AgentParseWorker] = None
+        self._recipe_steps: list[dict[str, Any]] = [
+            dict(s) for s in (initial_recipe_steps or []) if isinstance(s, dict)
+        ]
+        if initial_recipe_base_config is not None and self._recipe_steps:
+            self._recipe_base_cfg: Optional[dict[str, Any]] = dict(initial_recipe_base_config)
+        elif self._recipe_steps and initial_config is not None:
+            self._recipe_base_cfg = initial_config.model_dump()
+        else:
+            self._recipe_base_cfg = None
+        self._is_parsing_recipe: bool = False
+        self._recipe_worker: Optional[_RecipeParseWorker] = None
+        self._active_recipe_workers: set[_RecipeParseWorker] = set()
+        self._recipe_gen: int = 0
         self._blender_exe: Optional[str] = None
         self._ffmpeg_exe: Optional[str] = None
         self._frames_dir: str = ""
@@ -1052,6 +1120,18 @@ class RenderController(QObject):
     @Property(bool, notify=isParsingAgentChanged)
     def isParsingAgent(self) -> bool:
         return self._is_parsing_agent
+
+    @Property("QVariantList", notify=recipeStepsChanged)
+    def recipeStepsModel(self) -> list[dict[str, Any]]:
+        return [self._step_to_ui_dict(s) for s in self._recipe_steps]
+
+    @Property(int, notify=recipeStepsChanged)
+    def recipeStepCount(self) -> int:
+        return sum(1 for s in self._recipe_steps if s.get("enabled", True))
+
+    @Property(bool, notify=isParsingRecipeChanged)
+    def isParsingRecipe(self) -> bool:
+        return self._is_parsing_recipe
 
     @Property("QStringList", constant=True)
     def projectionModes(self) -> list[str]:
@@ -1401,6 +1481,21 @@ class RenderController(QObject):
             if not self._agent_worker.wait(500):
                 self._agent_worker.terminate()
                 self._agent_worker.wait(500)
+        self._recipe_gen += 1
+        recipe_workers = list(self._active_recipe_workers)
+        if self._recipe_worker is not None and self._recipe_worker not in recipe_workers:
+            recipe_workers.append(self._recipe_worker)
+        self._recipe_worker = None
+        self._active_recipe_workers.clear()
+        for rw in recipe_workers:
+            try:
+                if rw.isRunning():
+                    rw.quit()
+                    if not rw.wait(500):
+                        rw.terminate()
+                        rw.wait(500)
+            except RuntimeError:
+                pass
         if self._vtk_worker is not None:
             self._vtk_worker.shutdown()
 
@@ -2327,6 +2422,256 @@ class RenderController(QObject):
         self._agent_worker = worker
         worker.start()
 
+    @staticmethod
+    def _step_to_ui_dict(step: dict[str, Any]) -> dict[str, Any]:
+        from render_atoms.recipe import format_patch_summary
+
+        patch = step.get("patch") if isinstance(step.get("patch"), dict) else {}
+        return {
+            "id": str(step.get("id") or ""),
+            "intent": str(step.get("intent") or format_patch_summary(patch)),
+            "enabled": bool(step.get("enabled", True)),
+            "source": str(step.get("source") or "local"),
+            "patch": dict(patch),
+            "patch_json": json.dumps(patch, indent=2),
+            "summary": format_patch_summary(patch),
+        }
+
+    @Slot(dict)
+    def _on_recipe_parse_finished(self, result: dict[str, Any]) -> None:
+        sender = self.sender()
+        if sender in self._active_recipe_workers:
+            self._active_recipe_workers.discard(sender)
+        if sender is self._recipe_worker:
+            self._recipe_worker = None
+        if int(result.get("gen", -1)) != self._recipe_gen:
+            return
+        self._is_parsing_recipe = False
+        self.isParsingRecipeChanged.emit()
+        self._recipe_worker = None
+        self.recipeParseCompleted.emit({
+            "ok": bool(result.get("ok")),
+            "source": str(result.get("source") or ""),
+            "step": result.get("step"),
+            "error": str(result.get("error") or ""),
+        })
+
+    @Slot()
+    def cancelRecipeParse(self) -> None:
+        """Invalidate any in-flight async recipe parse and clear busy state."""
+        self._recipe_gen += 1
+        if self._is_parsing_recipe:
+            self._is_parsing_recipe = False
+            self.isParsingRecipeChanged.emit()
+
+    @Slot(str)
+    @Slot(str, str)
+    def requestRecipeStep(self, instruction: str, backend: str = "") -> None:
+        """Compile a recipe step locally (instant) or dispatch an external agent on a QThread."""
+        text = str(instruction).strip()
+        if not text:
+            self.recipeParseCompleted.emit({
+                "ok": False,
+                "source": "",
+                "step": None,
+                "error": "Enter a scene instruction first.",
+            })
+            return
+
+        if self._is_parsing_recipe:
+            return
+
+        chosen = (backend or self._agent_backend or "auto").strip().lower()
+        if chosen in self._available_agent_backends and chosen != self._agent_backend:
+            self._agent_backend = chosen
+            self.agentBackendChanged.emit()
+
+        current_cfg = self.build_config()
+
+        if chosen in ("local", "auto"):
+            try:
+                from render_atoms.recipe import compile_recipe_instruction
+
+                res = compile_recipe_instruction(
+                    text,
+                    current_cfg,
+                    ctx=None,
+                    backend="local",
+                    allow_llm=False,
+                )
+                self.recipeParseCompleted.emit({
+                    "ok": True,
+                    "source": "local",
+                    "step": self._step_to_ui_dict(res["step"]),
+                    "error": "",
+                })
+                return
+            except Exception as exc:
+                if chosen == "local":
+                    self.recipeParseCompleted.emit({
+                        "ok": False,
+                        "source": "",
+                        "step": None,
+                        "error": str(exc),
+                    })
+                    return
+
+        ctx = None
+        try:
+            ctx = self._get_selection_context()
+        except Exception:
+            ctx = None
+
+        self._recipe_gen += 1
+        gen = self._recipe_gen
+        self._is_parsing_recipe = True
+        self.isParsingRecipeChanged.emit()
+        worker = _RecipeParseWorker(gen, text, chosen, current_cfg, ctx, self)
+        worker.parseFinished.connect(self._on_recipe_parse_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._active_recipe_workers.add(worker)
+        self._recipe_worker = worker
+        worker.start()
+
+    @Slot(list, result=bool)
+    @Slot(list, "QVariantMap", result=bool)
+    def applyRecipeSteps(self, steps: list[Any], base_override: Any = None) -> bool:
+        """Validate and evaluate recipe steps onto the base config, updating the live scene."""
+        try:
+            from render_atoms.recipe import evaluate_recipe, format_patch_summary, validate_recipe_patch
+
+            cleaned_steps: list[dict[str, Any]] = []
+            for idx, raw in enumerate(steps or []):
+                if not isinstance(raw, dict):
+                    raise ValueError(f"Recipe step #{idx + 1} must be an object.")
+                pj = raw.get("patch_json")
+                if isinstance(pj, str) and pj.strip():
+                    parsed_patch = json.loads(pj)
+                    if not isinstance(parsed_patch, dict):
+                        raise ValueError(f"Step #{idx + 1} JSON must be an object (dict).")
+                else:
+                    raw_patch = raw.get("patch", {})
+                    if not isinstance(raw_patch, dict):
+                        raise ValueError(f"Step #{idx + 1} patch must be an object (dict).")
+                    parsed_patch = raw_patch
+                validated_patch = validate_recipe_patch(parsed_patch)
+                cleaned_steps.append({
+                    "id": str(raw.get("id") or f"s{idx + 1}"),
+                    "intent": str(raw.get("intent") or format_patch_summary(validated_patch)),
+                    "enabled": bool(raw.get("enabled", True)),
+                    "source": str(raw.get("source") or "local"),
+                    "patch": validated_patch,
+                })
+
+            if not cleaned_steps:
+                self._recipe_steps = []
+                self._recipe_base_cfg = None
+                self.recipeStepsChanged.emit()
+                self._set_error("")
+                return True
+
+            if isinstance(base_override, dict) and base_override:
+                base_dict = dict(base_override)
+                base_dict["input_file"] = self._input_file
+                base_cfg = rm.RenderConfig.model_validate(base_dict)
+                self._recipe_base_cfg = base_cfg.model_dump()
+            elif self._recipe_base_cfg is not None:
+                base_dict = dict(self._recipe_base_cfg)
+                base_dict["input_file"] = self._input_file
+                base_cfg = rm.RenderConfig.model_validate(base_dict)
+            else:
+                base_cfg = self.build_config()
+                self._recipe_base_cfg = base_cfg.model_dump()
+
+            cell = self._get_current_cell()
+            new_cfg = evaluate_recipe(base_cfg, cleaned_steps, cell=cell)
+            new_cfg = new_cfg.model_copy(update={"input_file": self._input_file})
+
+            self._recipe_steps = cleaned_steps
+            self.recipeStepsChanged.emit()
+            self._apply_config_values(new_cfg, emit=True)
+            self._set_active_preset("")
+            self._refresh_cli_command()
+            if self._preview_mode == "live" and VTK_AVAILABLE:
+                self._schedule_live_preview()
+            self._set_error("")
+            return True
+        except Exception as exc:
+            self._set_error(f"Recipe error: {exc}")
+            return False
+
+    @Slot(result="QVariantMap")
+    def snapshotRecipeSession(self) -> dict[str, Any]:
+        return {
+            "steps": [dict(s) for s in self._recipe_steps],
+            "base_cfg": dict(self._recipe_base_cfg) if self._recipe_base_cfg is not None else None,
+            "live_cfg": self.build_config().model_dump(),
+        }
+
+    @Slot("QVariantMap")
+    def restoreRecipeSession(self, snap: dict[str, Any]) -> None:
+        if not isinstance(snap, dict):
+            return
+        raw_steps = snap.get("steps")
+        self._recipe_steps = [dict(s) for s in (raw_steps or []) if isinstance(s, dict)]
+        raw_base = snap.get("base_cfg")
+        self._recipe_base_cfg = dict(raw_base) if isinstance(raw_base, dict) else None
+        raw_live = snap.get("live_cfg")
+        if isinstance(raw_live, dict) and raw_live:
+            restored_cfg = rm.RenderConfig.model_validate(raw_live)
+            self._apply_config_values(restored_cfg, emit=True)
+            self._set_active_preset("")
+            self._refresh_cli_command()
+            if self._preview_mode == "live" and VTK_AVAILABLE:
+                self._schedule_live_preview()
+        self.recipeStepsChanged.emit()
+
+    @Slot()
+    def resetRecipeBase(self) -> None:
+        """Snapshot the current live config as the recipe tape's base."""
+        self._recipe_base_cfg = self.build_config().model_dump()
+
+    @Slot(str, result="QVariantMap")
+    def parseRecipeFile(self, path_or_url: str) -> dict[str, Any]:
+        path_str = self.urlToPath(path_or_url)
+        if not path_str:
+            return {"ok": False, "steps": [], "base_config": None, "error": "No file selected."}
+        try:
+            from render_atoms.recipe import load_recipe_file
+
+            loaded = load_recipe_file(path_str)
+            return {
+                "ok": True,
+                "steps": [self._step_to_ui_dict(s) for s in loaded["steps"]],
+                "base_config": loaded.get("base_config"),
+                "error": "",
+            }
+        except Exception as exc:
+            return {"ok": False, "steps": [], "base_config": None, "error": str(exc)}
+
+    @Slot(str, result=bool)
+    def saveRecipe(self, path_or_url: str) -> bool:
+        path_str = self.urlToPath(path_or_url)
+        if not path_str:
+            return False
+        try:
+            from render_atoms.recipe import save_recipe_file
+
+            save_recipe_file(self._recipe_steps, path_str, base_config=self._recipe_base_cfg)
+            self._set_error("")
+            return True
+        except Exception as exc:
+            self._set_error(f"Save recipe failed: {exc}")
+            return False
+
+    @Slot(str, result=bool)
+    def loadRecipe(self, path_or_url: str) -> bool:
+        res = self.parseRecipeFile(path_or_url)
+        if not res.get("ok"):
+            self._set_error(f"Load recipe failed: {res.get('error')}")
+            return False
+        return self.applyRecipeSteps(res["steps"], res.get("base_config") or {})
+
     @Slot(str, result=str)
     def previewSelectionMatch(self, query: str) -> str:
         """Evaluate a selection query against the current frame and return a badge string."""
@@ -2618,6 +2963,8 @@ def launch_gui(
     input_file: Optional[str] = None,
     screenshot_out: Optional[str] = None,
     ui_theme: Optional[str] = None,
+    initial_recipe_steps: Optional[list[dict[str, Any]]] = None,
+    initial_recipe_base_config: Optional[dict[str, Any]] = None,
 ) -> int:
     """Create and run the Qt 6 / QML GUI."""
     if initial_config is None:
@@ -2630,7 +2977,13 @@ def launch_gui(
     app.setApplicationName("render_atoms")
 
     provider = VtkImageProvider() if VTK_AVAILABLE else None
-    ctrl = RenderController(initial_config=initial_config, image_provider=provider, ui_theme=ui_theme)
+    ctrl = RenderController(
+        initial_config=initial_config,
+        image_provider=provider,
+        ui_theme=ui_theme,
+        initial_recipe_steps=initial_recipe_steps,
+        initial_recipe_base_config=initial_recipe_base_config,
+    )
     _apply_qt_theme_palette(ctrl.uiTheme)
     app.aboutToQuit.connect(ctrl.shutdown)
 

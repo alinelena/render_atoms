@@ -37,6 +37,7 @@ ApplicationWindow {
         cameraWin.visible = false
         lightsWin.visible = false
         selectionsWin.visible = false
+        recipeWin.visible = false
         logWin.visible = false
         ctrl.requestQuit()
     }
@@ -2485,6 +2486,526 @@ ApplicationWindow {
     }
 
     Window {
+        id: recipeWin
+        objectName: "recipeWin"
+        transientParent: win
+        title: "Scene Recipe Tape — render_atoms"
+        width: 600
+        height: 640
+        minimumWidth: 500
+        minimumHeight: 460
+        visible: false
+        color: win.t.surfaceBg
+
+        palette.window: win.t.surfaceBg
+        palette.windowText: win.t.textPrimary
+        palette.base: win.t.inputBg
+        palette.alternateBase: win.t.subtleBg
+        palette.text: win.t.textPrimary
+        palette.button: win.t.subtleBg
+        palette.buttonText: win.t.textPrimary
+        palette.highlight: win.t.accent
+        palette.highlightedText: win.t.onAccent
+        palette.placeholderText: win.t.placeholderText
+        palette.mid: win.t.border
+        palette.dark: win.t.divider
+
+        property var origRecipeSession: ({})
+        property var dLoadedBaseConfig: null
+        property bool appliedInSession: false
+        property string panelError: ""
+        property string parseInfo: ""
+        property bool parseIsError: false
+        property string dBackend: ctrl.agentBackend
+        property var dSteps: []
+        property int stepsRev: 0
+
+        Connections {
+            target: ctrl
+            function onRecipeParseCompleted(res) {
+                if (!res || !res.ok || !res.step) {
+                    recipeWin.parseInfo = (res && res.error) ? res.error : "Could not compile instruction."
+                    recipeWin.parseIsError = true
+                    return
+                }
+                var copy = recipeWin.cloneSteps(recipeWin.dSteps)
+                copy.push(recipeWin.cloneOneStep(res.step))
+                recipeWin.setStepsList(copy)
+                recipeWin.parseInfo = "Added step (" + (res.source || "local") + "). Click Apply/OK to evaluate."
+                recipeWin.parseIsError = false
+                recipeWin.panelError = ""
+                recipeInput.text = ""
+            }
+        }
+
+        function cloneOneStep(s) {
+            return {
+                id: s.id !== undefined ? String(s.id) : ("s" + Math.floor(Math.random() * 100000)),
+                intent: s.intent !== undefined ? String(s.intent) : "",
+                enabled: s.enabled !== undefined ? Boolean(s.enabled) : true,
+                source: s.source !== undefined ? String(s.source) : "local",
+                patch: (s.patch && typeof s.patch === "object") ? s.patch : ({}),
+                patch_json: s.patch_json !== undefined ? String(s.patch_json) : JSON.stringify(s.patch || {}, null, 2),
+                summary: s.summary !== undefined ? String(s.summary) : "",
+                expanded: s.expanded !== undefined ? Boolean(s.expanded) : false
+            }
+        }
+
+        function cloneSteps(arr) {
+            var out = []
+            if (!arr) return out
+            for (var i = 0; i < arr.length; i++) {
+                out.push(cloneOneStep(arr[i]))
+            }
+            return out
+        }
+
+        function setStepsList(newList) {
+            dSteps = cloneSteps(newList)
+            stepsRev = stepsRev + 1
+        }
+
+        function updateStepField(idx, field, val) {
+            if (idx < 0 || idx >= dSteps.length) return
+            if (field === "intent" || field === "patch_json") {
+                // Mutate in place so Repeater delegates are NOT destroyed while typing.
+                dSteps[idx][field] = val
+                return
+            }
+            var copy = cloneSteps(dSteps)
+            copy[idx][field] = val
+            dSteps = copy
+        }
+
+        function removeStepAt(idx) {
+            var copy = cloneSteps(dSteps)
+            if (idx >= 0 && idx < copy.length) {
+                copy.splice(idx, 1)
+                setStepsList(copy)
+            }
+        }
+
+        function moveStep(idx, delta) {
+            var target = idx + delta
+            var copy = cloneSteps(dSteps)
+            if (idx < 0 || idx >= copy.length || target < 0 || target >= copy.length) return
+            var tmp = copy[idx]
+            copy[idx] = copy[target]
+            copy[target] = tmp
+            setStepsList(copy)
+        }
+
+        function openPanel() {
+            origRecipeSession = ctrl.snapshotRecipeSession()
+            dLoadedBaseConfig = null
+            appliedInSession = false
+            panelError = ""
+            parseInfo = ""
+            parseIsError = false
+            dBackend = ctrl.agentBackend
+            setStepsList(ctrl.recipeStepsModel)
+            visible = true
+            raise()
+            requestActivate()
+        }
+
+        function applyDraft() {
+            var expandedById = ({})
+            for (var i = 0; i < dSteps.length; i++) {
+                expandedById[String(dSteps[i].id || i)] = Boolean(dSteps[i].expanded)
+            }
+            var ok = false
+            if (dLoadedBaseConfig && typeof dLoadedBaseConfig === "object") {
+                ok = ctrl.applyRecipeSteps(dSteps, dLoadedBaseConfig)
+            } else {
+                ok = ctrl.applyRecipeSteps(dSteps)
+            }
+            if (!ok) {
+                panelError = ctrl.errorText
+                return false
+            }
+            dLoadedBaseConfig = null
+            var refreshed = cloneSteps(ctrl.recipeStepsModel)
+            for (var j = 0; j < refreshed.length; j++) {
+                var key = String(refreshed[j].id || j)
+                if (expandedById[key] !== undefined) {
+                    refreshed[j].expanded = expandedById[key]
+                }
+            }
+            setStepsList(refreshed)
+            appliedInSession = true
+            panelError = ""
+            return true
+        }
+
+        function okAndClose() {
+            if (!applyDraft()) return
+            visible = false
+        }
+
+        function cancelAndClose() {
+            ctrl.cancelRecipeParse()
+            if (appliedInSession) {
+                ctrl.restoreRecipeSession(origRecipeSession)
+            }
+            panelError = ""
+            visible = false
+        }
+
+        onClosing: function(close) {
+            if (win.quitting) {
+                close.accepted = true
+                return
+            }
+            close.accepted = false
+            cancelAndClose()
+        }
+
+        FileDialog {
+            id: loadRecipeDialog
+            title: "Load Scene Recipe Tape"
+            nameFilters: ["Recipe files (*.yaml *.yml *.json)", "All files (*)"]
+            onAccepted: {
+                var res = ctrl.parseRecipeFile(selectedFile)
+                if (!res || !res.ok) {
+                    recipeWin.panelError = (res && res.error) ? res.error : "Failed to load recipe."
+                    return
+                }
+                recipeWin.dLoadedBaseConfig = (res.base_config && typeof res.base_config === "object") ? res.base_config : null
+                recipeWin.setStepsList(res.steps || [])
+                recipeWin.parseInfo = "Loaded " + (res.steps ? res.steps.length : 0) + " step(s). Click Apply/OK to replay."
+                recipeWin.parseIsError = false
+                recipeWin.panelError = ""
+            }
+        }
+
+        FileDialog {
+            id: saveRecipeDialog
+            title: "Save Scene Recipe Tape"
+            fileMode: FileDialog.SaveFile
+            nameFilters: ["YAML recipe (*.yaml *.yml)", "JSON recipe (*.json)"]
+            onAccepted: {
+                if (!recipeWin.applyDraft()) {
+                    return
+                }
+                if (!ctrl.saveRecipe(selectedFile)) {
+                    recipeWin.panelError = ctrl.errorText
+                    return
+                }
+                recipeWin.parseInfo = "Saved recipe tape."
+                recipeWin.parseIsError = false
+                recipeWin.panelError = ""
+            }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 10
+
+            Label {
+                text: "Build an editable, replayable sequence of scene edits using natural language or inline JSON patches."
+                font.pixelSize: 11
+                color: win.t.textMuted
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            // Command bar
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                TextField {
+                    id: recipeInput
+                    objectName: "recipeInput"
+                    Layout.fillWidth: true
+                    placeholderText: "e.g. look down c*, dramatic lighting, metal polyhedra"
+                    font.pixelSize: 12
+                    enabled: !ctrl.isParsingRecipe
+                    onAccepted: {
+                        if (text.trim() !== "") {
+                            recipeWin.parseInfo = ""
+                            ctrl.requestRecipeStep(text, recipeWin.dBackend)
+                        }
+                    }
+                }
+
+                ComboBox {
+                    id: recipeBackendCombo
+                    objectName: "recipeBackendCombo"
+                    Layout.preferredWidth: 110
+                    font.pixelSize: 11
+                    model: ctrl.agentBackends
+                    currentIndex: Math.max(0, ctrl.agentBackends.indexOf(recipeWin.dBackend))
+                    onActivated: function(idx) {
+                        recipeWin.dBackend = ctrl.agentBackends[idx]
+                    }
+                }
+
+                Button {
+                    id: recipeAddBtn
+                    objectName: "recipeAddBtn"
+                    text: ctrl.isParsingRecipe ? "Asking..." : "Add Step"
+                    font.pixelSize: 11
+                    enabled: !ctrl.isParsingRecipe && recipeInput.text.trim() !== ""
+                    onClicked: {
+                        recipeWin.parseInfo = ""
+                        ctrl.requestRecipeStep(recipeInput.text, recipeWin.dBackend)
+                    }
+                }
+            }
+
+            Label {
+                visible: recipeWin.parseInfo !== ""
+                text: recipeWin.parseInfo
+                font.pixelSize: 11
+                color: recipeWin.parseIsError ? win.t.errorText : win.t.accent
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            // Quick example chips
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
+                Repeater {
+                    model: [
+                        "look down c*",
+                        "publication preset",
+                        "dramatic lighting, shadows on",
+                        "shift right 2",
+                        "hide unit cell",
+                        "4k, 128 samples",
+                        "show polyhedra on metals",
+                        "make linkers wire"
+                    ]
+                    Button {
+                        text: modelData
+                        font.pixelSize: 10
+                        padding: 4
+                        leftPadding: 8
+                        rightPadding: 8
+                        onClicked: {
+                            recipeInput.text = modelData
+                            recipeWin.parseInfo = ""
+                            ctrl.requestRecipeStep(modelData, recipeWin.dBackend)
+                        }
+                    }
+                }
+            }
+
+            // Tape actions row
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Button {
+                    objectName: "snapBaseBtn"
+                    text: "Snap Base"
+                    font.pixelSize: 11
+                    onClicked: {
+                        ctrl.resetRecipeBase()
+                        recipeWin.appliedInSession = true
+                        recipeWin.parseInfo = "Captured current scene as recipe base."
+                        recipeWin.parseIsError = false
+                    }
+                }
+
+                Button {
+                    text: "Load Recipe..."
+                    font.pixelSize: 11
+                    onClicked: loadRecipeDialog.open()
+                }
+
+                Button {
+                    text: "Save Recipe..."
+                    font.pixelSize: 11
+                    enabled: ctrl.recipeStepCount > 0 || recipeWin.dSteps.length > 0
+                    onClicked: saveRecipeDialog.open()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                    text: "Clear Tape"
+                    font.pixelSize: 11
+                    enabled: recipeWin.dSteps.length > 0
+                    onClicked: {
+                        recipeWin.setStepsList([])
+                        recipeWin.dLoadedBaseConfig = null
+                        recipeWin.parseInfo = "Tape cleared. Click Apply/OK to commit."
+                        recipeWin.parseIsError = false
+                    }
+                }
+            }
+
+            // Vertical step cards
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                color: win.t.windowBg
+                border.color: win.t.border
+                border.width: win.t.borderWidth
+                radius: 4
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: recipeWin.dSteps.length === 0
+                    text: "No recipe steps yet.\nType an instruction above or click an example chip."
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: 12
+                    color: win.t.textMuted
+                }
+
+                ScrollView {
+                    id: recipeStepsScroll
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    clip: true
+                    visible: recipeWin.dSteps.length > 0
+
+                    ColumnLayout {
+                        width: recipeStepsScroll.availableWidth
+                        spacing: 6
+
+                        Repeater {
+                            model: recipeWin.dSteps
+
+                            Rectangle {
+                                id: stepCard
+                                property int stepIdx: index
+                                Layout.fillWidth: true
+                                implicitHeight: cardCol.implicitHeight + 16
+                                color: win.t.subtleBg
+                                border.color: modelData.enabled ? win.t.border : win.t.divider
+                                border.width: win.t.borderWidth
+                                radius: 6
+                                opacity: modelData.enabled ? 1.0 : 0.65
+
+                                ColumnLayout {
+                                    id: cardCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 8
+                                    spacing: 6
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+
+                                        CheckBox {
+                                            checked: Boolean(modelData.enabled)
+                                            onToggled: recipeWin.updateStepField(stepCard.stepIdx, "enabled", checked)
+                                        }
+
+                                        TextField {
+                                            Layout.fillWidth: true
+                                            text: String(modelData.intent || "")
+                                            font.pixelSize: 11
+                                            onTextEdited: recipeWin.updateStepField(stepCard.stepIdx, "intent", text)
+                                        }
+
+                                        Rectangle {
+                                            color: win.t.subtleBg
+                                            border.color: win.t.border
+                                            border.width: win.t.borderWidth
+                                            radius: 3
+                                            implicitWidth: srcLbl.implicitWidth + 10
+                                            implicitHeight: 20
+                                            Label {
+                                                id: srcLbl
+                                                anchors.centerIn: parent
+                                                text: String(modelData.source || "local")
+                                                font.pixelSize: 9
+                                                color: win.t.textMuted
+                                            }
+                                        }
+
+                                        Button {
+                                            text: "↑"
+                                            implicitWidth: 26
+                                            implicitHeight: 24
+                                            enabled: stepCard.stepIdx > 0
+                                            onClicked: recipeWin.moveStep(stepCard.stepIdx, -1)
+                                        }
+
+                                        Button {
+                                            text: "↓"
+                                            implicitWidth: 26
+                                            implicitHeight: 24
+                                            enabled: stepCard.stepIdx < recipeWin.dSteps.length - 1
+                                            onClicked: recipeWin.moveStep(stepCard.stepIdx, 1)
+                                        }
+
+                                        Button {
+                                            text: "×"
+                                            implicitWidth: 26
+                                            implicitHeight: 24
+                                            onClicked: recipeWin.removeStepAt(stepCard.stepIdx)
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: String(modelData.summary || "")
+                                            font.pixelSize: 10
+                                            color: win.t.textSecondary
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Button {
+                                            text: modelData.expanded ? "Hide JSON" : "Edit JSON"
+                                            font.pixelSize: 10
+                                            implicitHeight: 22
+                                            onClicked: {
+                                                var copy = recipeWin.cloneSteps(recipeWin.dSteps)
+                                                copy[stepCard.stepIdx].expanded = !copy[stepCard.stepIdx].expanded
+                                                recipeWin.setStepsList(copy)
+                                            }
+                                        }
+                                    }
+
+                                    ScrollView {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 96
+                                        visible: Boolean(modelData.expanded)
+                                        clip: true
+
+                                        TextArea {
+                                            text: String(modelData.patch_json || "{}")
+                                            font.family: "monospace"
+                                            font.pixelSize: 11
+                                            wrapMode: TextEdit.NoWrap
+                                            onTextChanged: {
+                                                if (activeFocus) {
+                                                    recipeWin.updateStepField(stepCard.stepIdx, "patch_json", text)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            PopupFooter {
+                errorText: recipeWin.panelError
+                onCancelClicked: recipeWin.cancelAndClose()
+                onApplyClicked: recipeWin.applyDraft()
+                onOkClicked: recipeWin.okAndClose()
+            }
+        }
+    }
+
+    Window {
         id: logWin
         objectName: "logWin"
         transientParent: win
@@ -2631,6 +3152,12 @@ ApplicationWindow {
                     text: ctrl.selectionCount > 0 ? ("Select (" + ctrl.selectionCount + ")") : "Select"
                     active: selectionsWin.visible
                     onClicked: win.toggleToolWindow(selectionsWin)
+                }
+                ToolMenuButton {
+                    objectName: "recipeBtn"
+                    text: ctrl.recipeStepCount > 0 ? ("Recipe (" + ctrl.recipeStepCount + ")") : "Recipe"
+                    active: recipeWin.visible
+                    onClicked: win.toggleToolWindow(recipeWin)
                 }
 
                 ComboBox {

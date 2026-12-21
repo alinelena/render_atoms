@@ -1512,29 +1512,43 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], 
         raise ValueError(f"LLM request to {url} failed: {exc}") from exc
 
 
-def _parse_cli_json_envelope(stdout: str) -> dict[str, Any]:
+def _parse_cli_json_envelope(stdout: str, expected_key: str = "rules") -> dict[str, Any]:
     raw = stdout.strip()
     if not raw:
         raise ValueError("CLI agent returned empty output.")
     try:
         env = json.loads(raw)
     except json.JSONDecodeError:
-        return _extract_json_object(raw)
+        obj = _extract_json_object(raw)
+        if expected_key not in obj:
+            raise ValueError(f"CLI agent response missing required key {expected_key!r}.")
+        return obj
     if isinstance(env, dict):
-        if isinstance(env.get("structured_output"), dict) and "rules" in env["structured_output"]:
+        if isinstance(env.get("structured_output"), dict) and expected_key in env["structured_output"]:
             return env["structured_output"]
-        if "rules" in env:
+        if expected_key in env:
             return env
         for field_name in ("response", "result", "output", "content"):
             val = env.get(field_name)
-            if isinstance(val, dict) and "rules" in val:
+            if isinstance(val, dict) and expected_key in val:
                 return val
             if isinstance(val, str) and val.strip():
-                return _extract_json_object(val)
-    return _extract_json_object(raw)
+                obj = _extract_json_object(val)
+                if expected_key not in obj:
+                    raise ValueError(f"CLI agent response missing required key {expected_key!r}.")
+                return obj
+    obj = _extract_json_object(raw)
+    if expected_key not in obj:
+        raise ValueError(f"CLI agent response missing required key {expected_key!r}.")
+    return obj
 
 
-def _call_cli_agent(backend: str, prompt: str) -> dict[str, Any]:
+def _call_cli_agent(
+    backend: str,
+    prompt: str,
+    json_schema: dict[str, Any] | None = None,
+    expected_key: str = "rules",
+) -> dict[str, Any]:
     model = os.environ.get("RENDER_ATOMS_LLM_MODEL", "").strip()
     stdin_input: str | None = None
 
@@ -1542,6 +1556,7 @@ def _call_cli_agent(backend: str, prompt: str) -> dict[str, Any]:
         bin_path = _find_cli_binary("RENDER_ATOMS_AGY_BIN", "agy")
         if not bin_path:
             raise ValueError("agy CLI not found on PATH (or set RENDER_ATOMS_AGY_BIN).")
+        schema_obj = json_schema if json_schema is not None else _AGENT_OUTPUT_JSON_SCHEMA
         argv = [
             bin_path,
             "-p",
@@ -1549,7 +1564,7 @@ def _call_cli_agent(backend: str, prompt: str) -> dict[str, Any]:
             "--output-format",
             "json",
             "--json-schema",
-            json.dumps(_AGENT_OUTPUT_JSON_SCHEMA),
+            json.dumps(schema_obj),
             "--disable-slash-commands",
             "--effort",
             "low",
@@ -1612,10 +1627,10 @@ def _call_cli_agent(backend: str, prompt: str) -> dict[str, Any]:
         err_snip = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:240]
         raise ValueError(f"{backend} failed (exit {proc.returncode}): {err_snip}")
 
-    return _parse_cli_json_envelope(proc.stdout)
+    return _parse_cli_json_envelope(proc.stdout, expected_key=expected_key)
 
 
-def _call_api_backend(backend: str, prompt: str) -> dict[str, Any]:
+def _call_api_backend(backend: str, prompt: str, expected_key: str = "rules") -> dict[str, Any]:
     raw_text = ""
     if backend == "custom-url":
         custom_url = os.environ.get("RENDER_ATOMS_LLM_URL", "").strip()
@@ -1629,7 +1644,7 @@ def _call_api_backend(backend: str, prompt: str) -> dict[str, Any]:
             {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0},
             headers,
         )
-        if "rules" in body:
+        if expected_key in body:
             return body
         if "choices" in body:
             raw_text = body["choices"][0]["message"]["content"]

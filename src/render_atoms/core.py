@@ -3583,7 +3583,19 @@ if typer is not None:
         ] = None,
         agent_backend: Annotated[
             Optional[str],
-            typer.Option("--agent-backend", help="Selection agent backend: auto (default), local, agy, gemini-cli, claude-cli, codex-cli, custom-cmd, custom-url, gemini-api, openai-api, ollama."),
+            typer.Option("--agent-backend", help="Selection/recipe agent backend: auto (default), local, agy, gemini-cli, claude-cli, codex-cli, custom-cmd, custom-url, gemini-api, openai-api, ollama."),
+        ] = None,
+        do_instruction: Annotated[
+            Optional[str],
+            typer.Option("--do", metavar="INSTRUCTION", help="Natural-language scene edit instruction compiled into a recipe step (e.g., \"look down c*, dramatic lighting, metal polyhedra\")."),
+        ] = None,
+        recipe_path: Annotated[
+            Optional[Path],
+            typer.Option("--recipe", metavar="PATH", help="Load and replay a YAML/JSON scene recipe tape file."),
+        ] = None,
+        save_recipe_path: Annotated[
+            Optional[Path],
+            typer.Option("--save-recipe", metavar="PATH", help="Save the active recipe tape (steps) to a YAML/JSON file without exiting."),
         ] = None,
         list_presets: Annotated[
             bool,
@@ -3757,6 +3769,17 @@ if typer is not None:
         try:
             merged: dict[str, Any] = load_config_file(config) if config is not None else {}
 
+            recipe_steps: list[dict[str, Any]] = []
+            loaded_recipe_base_config: Optional[dict[str, Any]] = None
+            if recipe_path is not None:
+                from render_atoms.recipe import load_recipe_file
+
+                loaded_recipe = load_recipe_file(recipe_path)
+                if loaded_recipe.get("base_config"):
+                    loaded_recipe_base_config = dict(loaded_recipe["base_config"])
+                    merged.update(loaded_recipe["base_config"])
+                recipe_steps.extend(loaded_recipe.get("steps") or [])
+
             if preset is not None:
                 preset_key = _resolve_scene_preset(preset)
                 merged.update(SCENE_PRESETS[preset_key])
@@ -3867,6 +3890,47 @@ if typer is not None:
 
             cfg = RenderConfig.model_validate(merged)
 
+            pre_recipe_cfg: Optional[RenderConfig] = None
+            combined_steps: list[dict[str, Any]] = list(recipe_steps)
+            if combined_steps or (do_instruction is not None and do_instruction.strip()):
+                from render_atoms.recipe import compile_recipe_instruction, evaluate_recipe
+
+                pre_recipe_cfg = cfg
+                recipe_cell = None
+                inp_path = Path(str(cfg.input_file)).expanduser().resolve()
+                if inp_path.is_file():
+                    from ase.io import read as ase_read
+
+                    f_idx = _parse_frame_index(cfg.frame)
+                    loaded_rec = ase_read(str(inp_path), index=f_idx)
+                    first_rec = loaded_rec[0] if isinstance(loaded_rec, list) else loaded_rec
+                    if bool(first_rec.pbc.any()):
+                        recipe_cell = first_rec.get_cell()
+
+                if combined_steps:
+                    cfg = evaluate_recipe(cfg, combined_steps, cell=recipe_cell)
+
+                if do_instruction is not None and do_instruction.strip():
+                    res_do = compile_recipe_instruction(
+                        do_instruction.strip(),
+                        cfg,
+                        ctx=None,
+                        backend=agent_backend,
+                        allow_llm=True,
+                    )
+                    do_step = res_do["step"]
+                    combined_steps.append(do_step)
+                    cfg = evaluate_recipe(cfg, [do_step], cell=recipe_cell)
+
+            if save_recipe_path is not None:
+                from render_atoms.recipe import save_recipe_file
+
+                save_recipe_file(
+                    combined_steps,
+                    save_recipe_path,
+                    base_config=loaded_recipe_base_config,
+                )
+
             if save_config is not None:
                 save_config_file(cfg, save_config)
                 raise typer.Exit(code=0)
@@ -3874,7 +3938,18 @@ if typer is not None:
             if gui:
                 from render_atoms.gui import launch_gui
 
-                raise typer.Exit(code=launch_gui(initial_config=cfg, ui_theme=ui_theme))
+                raise typer.Exit(
+                    code=launch_gui(
+                        initial_config=cfg,
+                        ui_theme=ui_theme,
+                        initial_recipe_steps=combined_steps if combined_steps else None,
+                        initial_recipe_base_config=(
+                            pre_recipe_cfg.model_dump()
+                            if (combined_steps and pre_recipe_cfg is not None)
+                            else None
+                        ),
+                    )
+                )
 
             run_stage1(cfg)
         except ValidationError as exc:

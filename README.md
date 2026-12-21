@@ -129,12 +129,81 @@ With `uv`, the equivalent is `uv run render-atoms-gui MOF-5.cif` (or `uv run ren
 ```
 pixi.toml
 pyproject.toml
+skills/
+    render-atoms/      standalone agent skill (no MCP required)
+        SKILL.md
 src/render_atoms/
     __init__.py
     __main__.py        python -m render_atoms
     core.py            CLI + config + extraction + Blender stage
+    selections.py      per-group selection & polyhedra engine
+    recipe.py          editable scene recipe tape engine
     gui.py / gui.qml   optional Qt 6 / QML GUI
     vtk_preview.py     optional live VTK preview
+```
+
+## Agent Skills
+
+The `render-atoms` agent skill lives in its own standalone folder at
+[`skills/render-atoms/`](skills/render-atoms/) so you can install it into any
+AI coding agent without pulling in the rest of this repository's developer skills.
+No MCP server is required.
+
+### Install into your agent
+
+Replace `<target-skills-dir>` with the skills directory for your agent:
+
+| Agent | Project-local path | Global (user) path |
+|---|---|---|
+| Antigravity / generic `.agents` | `.agents/skills` | `~/.gemini/config/skills` or `~/.agents/skills` |
+| Claude Code | `.claude/skills` | `~/.claude/skills` |
+| Codex CLI | `.agents/skills` | `~/.codex/skills` |
+
+**From a local clone (copy):**
+
+```bash
+mkdir -p <target-skills-dir>
+cp -r /path/to/render_atoms/skills/render-atoms <target-skills-dir>/
+```
+
+**From a local clone (symlink — stays automatically in sync with `git pull`):**
+
+```bash
+mkdir -p <target-skills-dir>
+ln -s /path/to/render_atoms/skills/render-atoms <target-skills-dir>/render-atoms
+```
+
+**Directly from GitHub (sparse checkout, only `skills/render-atoms`):**
+
+```bash
+git clone --depth 1 --filter=blob:none --sparse \
+  https://github.com/alinelena/render_atoms.git /tmp/render_atoms-skill
+git -C /tmp/render_atoms-skill sparse-checkout set skills/render-atoms
+mkdir -p <target-skills-dir>
+cp -r /tmp/render_atoms-skill/skills/render-atoms <target-skills-dir>/
+rm -rf /tmp/render_atoms-skill
+```
+
+Inside this repository itself, `.agents/skills/render-atoms` is already
+symlinked to `../../skills/render-atoms`.
+
+### Update the skill
+
+* **If you symlinked it:** just run `git pull` inside your `render_atoms` clone — updates apply immediately.
+* **If you copied it from a local clone:**
+
+  ```bash
+  git -C /path/to/render_atoms pull
+  rm -rf <target-skills-dir>/render-atoms
+  cp -r /path/to/render_atoms/skills/render-atoms <target-skills-dir>/
+  ```
+
+* **If you installed it via sparse checkout:** re-run the sparse-checkout install block above to replace `<target-skills-dir>/render-atoms` with the latest version.
+
+### Uninstall
+
+```bash
+rm -rf <target-skills-dir>/render-atoms
 ```
 
 ## Troubleshooting

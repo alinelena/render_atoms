@@ -1,0 +1,10 @@
+version: 1
+steps:
+- id: s6abd80
+  intent: representation cpk, color scheme vmd, material metallic
+  enabled: true
+  source: local
+  patch:
+    representation: cpk
+    color_scheme: vmd
+    material: metallic

@@ -1,0 +1,10 @@
+version: 1
+steps:
+- id: sebbbe4
+  intent: color scheme vesta, material glass, matt light
+  enabled: true
+  source: local
+  patch:
+    color_scheme: vesta
+    material: glass
+    light_preset: soft
