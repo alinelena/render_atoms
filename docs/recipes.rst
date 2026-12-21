@@ -46,6 +46,36 @@ Another example included in the repository is
 material glass, matt light`` — where ``matt light`` maps to the diffuse ``soft``
 lighting preset).
 
+Video Walkthroughs
+------------------
+
+UiO-66: CPK · VMD · Metallic
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. raw:: html
+
+   <video controls playsinline preload="metadata" width="100%">
+     <source src="_static/videos/demo_UiO66_recipe_cpk_vmd_metallic.mp4" type="video/mp4">
+     Your browser does not support HTML5 video.
+   </video>
+
+Corresponding Blender Cycles render produced by replaying
+``examples/mofs/uio66_cpk_vmd_metallic.recipe.yaml``:
+
+.. image:: _static/images/UiO66_cpk_vmd_metallic.png
+   :alt: UiO-66 rendered with CPK representation, VMD colour scheme, and metallic material in Blender Cycles
+   :width: 100%
+
+MOF-5: VESTA · Glass · Soft light
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. raw:: html
+
+   <video controls playsinline preload="metadata" width="100%">
+     <source src="_static/videos/demo_MOF5_recipe_vesta_glass_soft.mp4" type="video/mp4">
+     Your browser does not support HTML5 video.
+   </video>
+
 GUI Workflow
 ------------
 

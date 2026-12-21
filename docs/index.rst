@@ -11,6 +11,7 @@ films) and an optional **Qt 6 / QML GUI** featuring a live **VTK** preview.
 
    quickstart
    recipes
+   demos
    skills
 
 Highlights

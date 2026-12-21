@@ -4,10 +4,31 @@ build-backend = "hatchling.build"
 
 [project]
 name = "render-atoms"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Render CIF / EXTXYZ structures (MOFs, crystals, molecules, trajectories) with Blender, with a Qt/QML + VTK live-preview GUI."
 readme = "README.md"
 requires-python = ">=3.11"
+keywords = [
+    "blender",
+    "cycles",
+    "chemistry",
+    "crystallography",
+    "mof",
+    "cif",
+    "molecular-visualization",
+    "vtk",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Visualization",
+]
 dependencies = [
     "ase>=3.22",
     "numpy>=1.26",
@@ -17,6 +38,12 @@ dependencies = [
     "pydantic>=2.5",
     "pyyaml>=6.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/alinelena/render_atoms"
+Repository = "https://github.com/alinelena/render_atoms"
+Documentation = "https://alinelena.github.io/render_atoms/"
+Issues = "https://github.com/alinelena/render_atoms/issues"
 
 [project.optional-dependencies]
 # Qt 6 / QML GUI plus the VTK live preview.
@@ -28,6 +55,9 @@ gui = [
 [project.scripts]
 render-atoms = "render_atoms.core:main"
 render-atoms-gui = "render_atoms.gui:main"
+
+[tool.hatch.version]
+path = "src/render_atoms/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/render_atoms"]
