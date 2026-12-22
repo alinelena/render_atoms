@@ -725,12 +725,14 @@ class _AgentParseWorker(QThread):
         instruction: str,
         backend: str,
         ctx: Any,
+        runtime_creds: Optional[dict[str, str]] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._instruction = instruction
         self._backend = backend
         self._ctx = ctx
+        self._runtime_creds = dict(runtime_creds) if runtime_creds else None
 
     def run(self) -> None:
         try:
@@ -741,6 +743,7 @@ class _AgentParseWorker(QThread):
                 ctx=self._ctx,
                 allow_llm=True,
                 backend=self._backend,
+                runtime_creds=self._runtime_creds,
             )
             validated = RenderController._coerce_selection_rules(res["rules"])
             self.parseFinished.emit({
@@ -770,6 +773,8 @@ class _RecipeParseWorker(QThread):
         backend: str,
         current_cfg: rm.RenderConfig,
         ctx: Any,
+        atoms: Any = None,
+        runtime_creds: Optional[dict[str, str]] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -778,6 +783,8 @@ class _RecipeParseWorker(QThread):
         self._backend = backend
         self._current_cfg = current_cfg
         self._ctx = ctx
+        self._atoms = atoms
+        self._runtime_creds = dict(runtime_creds) if runtime_creds else None
 
     def run(self) -> None:
         try:
@@ -789,6 +796,8 @@ class _RecipeParseWorker(QThread):
                 ctx=self._ctx,
                 backend=self._backend,
                 allow_llm=True,
+                atoms=self._atoms,
+                runtime_creds=self._runtime_creds,
             )
             step = res["step"]
             self.parseFinished.emit({
@@ -804,6 +813,76 @@ class _RecipeParseWorker(QThread):
                 "ok": False,
                 "source": "",
                 "step": None,
+                "error": str(exc),
+            })
+
+
+class _EditAgentWorker(QThread):
+    """Background worker for LLM-assisted structure selection / editing in Edit popup."""
+
+    parseFinished = Signal(dict)
+
+    def __init__(
+        self,
+        gen: int,
+        instruction: str,
+        mode: str,
+        backend: str,
+        cur_atoms: Any,
+        base_atoms: Any,
+        bond_scale: float,
+        runtime_creds: Optional[dict[str, str]] = None,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._gen = gen
+        self._instruction = instruction
+        self._mode = mode
+        self._backend = backend
+        self._cur_atoms = cur_atoms
+        self._base_atoms = base_atoms
+        self._bond_scale = float(bond_scale)
+        self._runtime_creds = dict(runtime_creds) if runtime_creds else None
+
+    def run(self) -> None:
+        try:
+            from render_atoms.structure_edit import parse_edit_agent_instruction
+
+            res = parse_edit_agent_instruction(
+                self._instruction,
+                self._cur_atoms,
+                mode=self._mode,
+                bond_scale=self._bond_scale,
+                backend=self._backend,
+                allow_llm=True,
+                runtime_creds=self._runtime_creds,
+                base_atoms=self._base_atoms,
+            )
+            self.parseFinished.emit({
+                "gen": self._gen,
+                "ok": True,
+                "mode": str(res["mode"]),
+                "source": str(res.get("source") or ""),
+                "query": str(res.get("query") or ""),
+                "indices": list(res.get("indices") or []),
+                "count": int(res.get("count") or 0),
+                "raw_ops": list(res.get("ops") or []),
+                "clear_ops": bool(res.get("clear_ops", False)),
+                "explanation": str(res.get("explanation") or ""),
+                "error": "",
+            })
+        except Exception as exc:
+            self.parseFinished.emit({
+                "gen": self._gen,
+                "ok": False,
+                "mode": self._mode,
+                "source": "",
+                "query": "",
+                "indices": [],
+                "count": 0,
+                "raw_ops": [],
+                "clear_ops": False,
+                "explanation": "",
                 "error": str(exc),
             })
 
@@ -897,8 +976,12 @@ class RenderController(QObject):
     uiThemeChanged = Signal()
     selectionsChanged = Signal()
     agentBackendChanged = Signal()
+    agentCredsChanged = Signal()
     isParsingAgentChanged = Signal()
     agentParseCompleted = Signal("QVariantMap")
+    isParsingEditAgentChanged = Signal()
+    editAgentCompleted = Signal("QVariantMap")
+    editAgentCancelled = Signal()
     recipeStepsChanged = Signal()
     isParsingRecipeChanged = Signal()
     recipeParseCompleted = Signal("QVariantMap")
@@ -962,20 +1045,33 @@ class RenderController(QObject):
         self._edit_hud_text: str = ""
         self._edit_clash_count: int = 0
         self._builtin_molecules_cache: Optional[list[str]] = None
+        self._builtin_groups_cache: Optional[list[str]] = None
         self._sel_ctx_key: Optional[tuple[Any, ...]] = None
         self._sel_ctx: Any = None
         self._cell_cache_key: Optional[tuple[Any, ...]] = None
         self._cell_cache_mat: Optional[np.ndarray] = None
-        from render_atoms.selections import detect_agent_backends
+        from render_atoms.selections import _normalize_backend_name, detect_agent_backends
 
         self._agent_backends_info: list[dict[str, Any]] = detect_agent_backends()
+        _api_ids = {"anthropic-api", "openai-api", "gemini-api", "ollama", "custom-url"}
         self._available_agent_backends: list[str] = [
-            b["id"] for b in self._agent_backends_info if b["available"]
+            b["id"]
+            for b in self._agent_backends_info
+            if b["available"] or b["id"] in _api_ids
         ]
-        env_backend = os.environ.get("RENDER_ATOMS_AGENT_BACKEND", "auto").strip().lower() or "auto"
-        self._agent_backend: str = env_backend if env_backend in self._available_agent_backends else "auto"
+        raw_env_backend = os.environ.get("RENDER_ATOMS_AGENT_BACKEND", "").strip()
+        norm_env_backend = _normalize_backend_name(raw_env_backend) if raw_env_backend else "auto"
+        self._agent_backend: str = (
+            norm_env_backend if norm_env_backend in self._available_agent_backends else "auto"
+        )
+        # Session-only in-memory credentials scoped per backend (NEVER saved to config/recipe/CLI/disk)
+        self._agent_creds_by_backend: dict[str, dict[str, str]] = {}
         self._is_parsing_agent: bool = False
         self._agent_worker: Optional[_AgentParseWorker] = None
+        self._is_parsing_edit_agent: bool = False
+        self._edit_agent_worker: Optional[_EditAgentWorker] = None
+        self._active_edit_agent_workers: set[_EditAgentWorker] = set()
+        self._edit_agent_gen: int = 0
         self._recipe_steps: list[dict[str, Any]] = [
             dict(s) for s in (initial_recipe_steps or []) if isinstance(s, dict)
         ]
@@ -1145,12 +1241,70 @@ class RenderController(QObject):
         if v and v != self._agent_backend:
             self._agent_backend = v
             self.agentBackendChanged.emit()
+            self.agentCredsChanged.emit()
 
     agentBackend = Property(str, _get_agent_backend, _set_agent_backend, notify=agentBackendChanged)
+
+    def _get_runtime_creds(self, backend: Optional[str] = None) -> dict[str, str]:
+        bid = str(backend or self._agent_backend or "auto").strip().lower()
+        bucket = self._agent_creds_by_backend.get(bid) or {}
+        creds: dict[str, str] = {}
+        if bucket.get("api_key", "").strip():
+            creds["api_key"] = bucket["api_key"].strip()
+        if bucket.get("model", "").strip():
+            creds["model"] = bucket["model"].strip()
+        if bucket.get("base_url", "").strip():
+            creds["base_url"] = bucket["base_url"].strip()
+        if creds:
+            creds["provider"] = bid
+        return creds
+
+    def _get_cred_field(self, field: str) -> str:
+        bid = str(self._agent_backend or "auto").strip().lower()
+        return str((self._agent_creds_by_backend.get(bid) or {}).get(field, ""))
+
+    def _set_cred_field(self, field: str, value: str) -> None:
+        bid = str(self._agent_backend or "auto").strip().lower()
+        bucket = self._agent_creds_by_backend.setdefault(bid, {})
+        v = str(value or "")
+        if bucket.get(field, "") != v:
+            bucket[field] = v
+            self.agentCredsChanged.emit()
+
+    agentApiKey = Property(
+        str,
+        lambda self: self._get_cred_field("api_key"),
+        lambda self, v: self._set_cred_field("api_key", v),
+        notify=agentCredsChanged,
+    )
+    agentModel = Property(
+        str,
+        lambda self: self._get_cred_field("model"),
+        lambda self, v: self._set_cred_field("model", v),
+        notify=agentCredsChanged,
+    )
+    agentBaseUrl = Property(
+        str,
+        lambda self: self._get_cred_field("base_url"),
+        lambda self, v: self._set_cred_field("base_url", v),
+        notify=agentCredsChanged,
+    )
 
     @Property(bool, notify=isParsingAgentChanged)
     def isParsingAgent(self) -> bool:
         return self._is_parsing_agent
+
+    @Property(bool, notify=isParsingEditAgentChanged)
+    def isParsingEditAgent(self) -> bool:
+        return self._is_parsing_edit_agent
+
+    @Property("QStringList", constant=True)
+    def builtinFunctionalGroups(self) -> list[str]:
+        if self._builtin_groups_cache is None:
+            from render_atoms.structure_edit import list_builtin_functional_groups
+
+            self._builtin_groups_cache = list_builtin_functional_groups()
+        return list(self._builtin_groups_cache)
 
     @Property("QVariantList", notify=recipeStepsChanged)
     def recipeStepsModel(self) -> list[dict[str, Any]]:
@@ -1282,6 +1436,7 @@ class RenderController(QObject):
         ops_key = tuple(
             (
                 op.op, op.query, op.element, op.molecule, op.molecule_source,
+                op.group, op.group_source, round(float(op.dihedral_deg), 8),
                 op.position, op.coord_mode, op.rotation_deg, op.wrap,
             )
             for op in self._structure_ops
@@ -1389,11 +1544,14 @@ class RenderController(QObject):
         elif attr in ("_input_file", "_repeat_x", "_repeat_y", "_repeat_z", "_frame_spec"):
             self._clear_picks_internal(emit=True, invalidate_snapshot=True)
             self._clear_edit_hud_internal(emit=True)
+            self.cancelEditAgent()
             self._sel_ctx_key = None
         elif attr in ("_boundary", "_bond_scale"):
             self._pick_tether = None
             self._last_pick_snapshot = {}
             self._sel_ctx_key = None
+            if attr == "_bond_scale":
+                self.cancelEditAgent()
             self.pickedAtomsChanged.emit()
         signal.emit()
         if update_cli:
@@ -1590,6 +1748,21 @@ class RenderController(QObject):
                         rw.wait(500)
             except RuntimeError:
                 pass
+        self._edit_agent_gen += 1
+        edit_workers = list(self._active_edit_agent_workers)
+        if self._edit_agent_worker is not None and self._edit_agent_worker not in edit_workers:
+            edit_workers.append(self._edit_agent_worker)
+        self._edit_agent_worker = None
+        self._active_edit_agent_workers.clear()
+        for ew in edit_workers:
+            try:
+                if ew.isRunning():
+                    ew.quit()
+                    if not ew.wait(500):
+                        ew.terminate()
+                        ew.wait(500)
+            except RuntimeError:
+                pass
         if self._vtk_worker is not None:
             self._vtk_worker.shutdown()
 
@@ -1727,11 +1900,13 @@ class RenderController(QObject):
             if new_struct_key != old_struct_key:
                 self._clear_picks_internal(emit=True, invalidate_snapshot=True)
                 self._clear_edit_hud_internal(emit=True)
+                self.cancelEditAgent()
                 self._sel_ctx_key = None
             elif old_bnd_key is not None and new_bnd_key != old_bnd_key:
                 self._pick_tether = None
                 self._last_pick_snapshot = {}
                 self._sel_ctx_key = None
+                self.cancelEditAgent()
                 self.pickedAtomsChanged.emit()
 
         theme_changed = False
@@ -2447,11 +2622,14 @@ class RenderController(QObject):
         if any(s in changed_signals for s in ("inputFileChanged", "repeatXChanged", "repeatYChanged", "repeatZChanged", "frameSpecChanged")):
             self._clear_picks_internal(emit=True, invalidate_snapshot=True)
             self._clear_edit_hud_internal(emit=True)
+            self.cancelEditAgent()
             self._sel_ctx_key = None
         elif any(s in changed_signals for s in ("boundaryChanged", "bondScaleChanged")):
             self._pick_tether = None
             self._last_pick_snapshot = {}
             self._sel_ctx_key = None
+            if "bondScaleChanged" in changed_signals:
+                self.cancelEditAgent()
             self.pickedAtomsChanged.emit()
         if "uiThemeChanged" in changed_signals:
             _apply_qt_theme_palette(self._ui_theme)
@@ -2480,7 +2658,13 @@ class RenderController(QObject):
             except Exception:
                 ctx = None
             chosen = (backend or self._agent_backend or "auto").strip().lower()
-            res = parse_agent_instruction(instruction, ctx=ctx, allow_llm=True, backend=chosen)
+            res = parse_agent_instruction(
+                instruction,
+                ctx=ctx,
+                allow_llm=True,
+                backend=chosen,
+                runtime_creds=self._get_runtime_creds(chosen),
+            )
             validated = self._coerce_selection_rules(res["rules"])
             return {
                 "ok": True,
@@ -2522,8 +2706,7 @@ class RenderController(QObject):
 
         chosen = (backend or self._agent_backend or "auto").strip().lower()
         if chosen in self._available_agent_backends and chosen != self._agent_backend:
-            self._agent_backend = chosen
-            self.agentBackendChanged.emit()
+            self._set_agent_backend(chosen)
 
         # Instant synchronous path for local parser (or auto when local succeeds)
         if chosen in ("local", "auto"):
@@ -2557,7 +2740,7 @@ class RenderController(QObject):
 
         self._is_parsing_agent = True
         self.isParsingAgentChanged.emit()
-        worker = _AgentParseWorker(text, chosen, ctx, self)
+        worker = _AgentParseWorker(text, chosen, ctx, self._get_runtime_creds(chosen), self)
         worker.parseFinished.connect(self._on_agent_parse_finished)
         worker.finished.connect(worker.deleteLater)
         self._agent_worker = worker
@@ -2624,8 +2807,7 @@ class RenderController(QObject):
 
         chosen = (backend or self._agent_backend or "auto").strip().lower()
         if chosen in self._available_agent_backends and chosen != self._agent_backend:
-            self._agent_backend = chosen
-            self.agentBackendChanged.emit()
+            self._set_agent_backend(chosen)
 
         current_cfg = self.build_config()
 
@@ -2663,11 +2845,28 @@ class RenderController(QObject):
         except Exception:
             ctx = None
 
+        atoms_for_recipe = None
+        try:
+            atoms_for_recipe = self._get_current_home_atoms(apply_ops=True)
+        except Exception:
+            try:
+                atoms_for_recipe = self._get_current_home_atoms(apply_ops=False)
+            except Exception:
+                atoms_for_recipe = None
         self._recipe_gen += 1
         gen = self._recipe_gen
         self._is_parsing_recipe = True
         self.isParsingRecipeChanged.emit()
-        worker = _RecipeParseWorker(gen, text, chosen, current_cfg, ctx, self)
+        worker = _RecipeParseWorker(
+            gen,
+            text,
+            chosen,
+            current_cfg,
+            ctx,
+            atoms=atoms_for_recipe,
+            runtime_creds=self._get_runtime_creds(chosen),
+            parent=self,
+        )
         worker.parseFinished.connect(self._on_recipe_parse_finished)
         worker.finished.connect(worker.deleteLater)
         self._active_recipe_workers.add(worker)
@@ -2975,6 +3174,7 @@ class RenderController(QObject):
         self._structure_ops = validated
         self._clear_picks_internal(emit=True, invalidate_snapshot=True)
         self._clear_edit_hud_internal(emit=True)
+        self.cancelEditAgent()
         self._sel_ctx_key = None
         self.structureOpsChanged.emit()
         self._set_active_preset("")
@@ -3028,6 +3228,7 @@ class RenderController(QObject):
         self._pick_mode = bool(snap.get("pick_mode", False))
         self._last_pick_snapshot = {}
         self._clear_edit_hud_internal(emit=True)
+        self.cancelEditAgent()
         self._sel_ctx_key = None
         self.structureOpsChanged.emit()
         self.pickedAtomsChanged.emit()
@@ -3036,6 +3237,198 @@ class RenderController(QObject):
         self._refresh_cli_command()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=False)
+
+    def _get_current_home_atoms(self, apply_ops: bool = True) -> Any:
+        input_str = self._input_file.strip()
+        if not input_str:
+            return None
+        path = Path(input_str).expanduser().resolve()
+        if not path.is_file():
+            return None
+        from ase.io import read as ase_read
+
+        f_idx = rm._parse_frame_index(self._frame_spec.strip() or None)
+        loaded = ase_read(str(path), index=f_idx)
+        atoms_list = loaded if isinstance(loaded, list) else [loaded]
+        if len(atoms_list) != 1:
+            return None
+        at = atoms_list[0].copy()
+        rep = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
+        if rep != (1, 1, 1) and any(at.pbc):
+            at = at.repeat(rep)
+        if apply_ops:
+            enabled_ops = [op for op in self._structure_ops if op.enabled]
+            if enabled_ops:
+                from render_atoms.structure_edit import apply_structure_ops
+
+                at = apply_structure_ops(at, enabled_ops, bond_scale=float(self._bond_scale))["atoms"]
+        return at
+
+    @staticmethod
+    def _empty_edit_agent_payload(mode: str, error: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "mode": str(mode or ""),
+            "source": "",
+            "query": "",
+            "indices": [],
+            "count": 0,
+            "ops": [],
+            "clear_ops": False,
+            "explanation": "",
+            "error": str(error),
+        }
+
+    @Slot(dict)
+    def _on_edit_agent_finished(self, result: dict[str, Any]) -> None:
+        sender = self.sender()
+        if sender in self._active_edit_agent_workers:
+            self._active_edit_agent_workers.discard(sender)
+        if sender is self._edit_agent_worker:
+            self._edit_agent_worker = None
+        if int(result.get("gen", -1)) != self._edit_agent_gen:
+            return
+        self._is_parsing_edit_agent = False
+        self.isParsingEditAgentChanged.emit()
+        raw_ops = result.get("raw_ops") or []
+        ui_ops: list[dict[str, Any]] = []
+        if result.get("ok") and raw_ops:
+            try:
+                ui_ops = [self._op_to_ui_dict(rm.StructureOp.model_validate(o)) for o in raw_ops]
+            except Exception as exc:
+                self.editAgentCompleted.emit(
+                    self._empty_edit_agent_payload(str(result.get("mode") or ""), str(exc))
+                )
+                return
+        self.editAgentCompleted.emit({
+            "ok": bool(result.get("ok")),
+            "mode": str(result.get("mode") or ""),
+            "source": str(result.get("source") or ""),
+            "query": str(result.get("query") or ""),
+            "indices": list(result.get("indices") or []),
+            "count": int(result.get("count") or 0),
+            "ops": ui_ops,
+            "clear_ops": bool(result.get("clear_ops", False)),
+            "explanation": str(result.get("explanation") or ""),
+            "error": str(result.get("error") or ""),
+        })
+
+    @Slot()
+    def cancelEditAgent(self) -> None:
+        """Invalidate any in-flight async edit-agent request and clear busy state."""
+        self._edit_agent_gen += 1
+        if self._is_parsing_edit_agent:
+            self._is_parsing_edit_agent = False
+            self.isParsingEditAgentChanged.emit()
+            self.editAgentCancelled.emit()
+
+    @Slot(str, str)
+    @Slot(str, str, str)
+    def requestEditAgent(self, instruction: str, mode: str, backend: str = "") -> None:
+        """Resolve an Edit popup AI select/edit request synchronously (local) or via QThread."""
+        text = str(instruction).strip()
+        mode_norm = str(mode or "").strip().lower()
+        if not text:
+            self.editAgentCompleted.emit(
+                self._empty_edit_agent_payload(mode_norm, "Enter an instruction first.")
+            )
+            return
+        if mode_norm not in ("select", "edit"):
+            self.editAgentCompleted.emit(
+                self._empty_edit_agent_payload(mode_norm, f"Invalid edit-agent mode: {mode!r}.")
+            )
+            return
+        if self._is_parsing_edit_agent:
+            return
+
+        chosen = (backend or self._agent_backend or "auto").strip().lower()
+        if chosen in self._available_agent_backends and chosen != self._agent_backend:
+            self._agent_backend = chosen
+            self.agentBackendChanged.emit()
+            self.agentCredsChanged.emit()
+
+        try:
+            base_atoms = self._get_current_home_atoms(apply_ops=False)
+        except Exception as exc:
+            self.editAgentCompleted.emit(self._empty_edit_agent_payload(mode_norm, str(exc)))
+            return
+        if base_atoms is None:
+            self.editAgentCompleted.emit(
+                self._empty_edit_agent_payload(
+                    mode_norm,
+                    "Edit assistant requires a valid single-frame structure.",
+                )
+            )
+            return
+        cur_atoms = base_atoms.copy()
+        enabled_ops = [op for op in self._structure_ops if op.enabled]
+        if enabled_ops:
+            try:
+                from render_atoms.structure_edit import apply_structure_ops
+
+                cur_atoms = apply_structure_ops(
+                    base_atoms,
+                    enabled_ops,
+                    bond_scale=float(self._bond_scale),
+                )["atoms"]
+            except Exception:
+                cur_atoms = base_atoms.copy()
+
+        if chosen in ("local", "auto"):
+            try:
+                from render_atoms.structure_edit import parse_edit_agent_instruction
+
+                res = parse_edit_agent_instruction(
+                    text,
+                    cur_atoms,
+                    mode=mode_norm,
+                    bond_scale=float(self._bond_scale),
+                    backend="local",
+                    allow_llm=False,
+                    base_atoms=base_atoms,
+                )
+                ui_ops = [
+                    self._op_to_ui_dict(rm.StructureOp.model_validate(o))
+                    for o in (res.get("ops") or [])
+                ]
+                self.editAgentCompleted.emit({
+                    "ok": True,
+                    "mode": str(res["mode"]),
+                    "source": str(res.get("source") or "local"),
+                    "query": str(res.get("query") or ""),
+                    "indices": list(res.get("indices") or []),
+                    "count": int(res.get("count") or 0),
+                    "ops": ui_ops,
+                    "clear_ops": bool(res.get("clear_ops", False)),
+                    "explanation": str(res.get("explanation") or ""),
+                    "error": "",
+                })
+                return
+            except Exception as exc:
+                if chosen == "local":
+                    self.editAgentCompleted.emit(self._empty_edit_agent_payload(mode_norm, str(exc)))
+                    return
+
+        self._edit_agent_gen += 1
+        gen = self._edit_agent_gen
+        self._is_parsing_edit_agent = True
+        self.isParsingEditAgentChanged.emit()
+        worker = _EditAgentWorker(
+            gen,
+            text,
+            mode_norm,
+            chosen,
+            cur_atoms,
+            base_atoms,
+            float(self._bond_scale),
+            runtime_creds=self._get_runtime_creds(chosen),
+            parent=self,
+        )
+        worker.parseFinished.connect(self._on_edit_agent_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._active_edit_agent_workers.add(worker)
+        self._edit_agent_worker = worker
+        worker.start()
 
     @Slot(str, result="QVariantMap")
     def saveEditedStructure(self, path_or_url: str) -> dict[str, Any]:

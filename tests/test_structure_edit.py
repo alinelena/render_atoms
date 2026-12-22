@@ -634,6 +634,97 @@ def test_offscreen_qml_toolbar_edit_flow_and_multiframe() -> None:
             res = ctrl.saveEditedStructure(str(out_cif))
             assert res["ok"] is True and out_cif.is_file()
 
+        # Verify Edit popup AI bar, API settings sync & non-leakage, Replace Group empty-text guard,
+        # editOpsScroll height > 0 and editPopupFooter non-clipping at minimumHeight 560
+        QMetaObject.invokeMethod(edit_win, "openPanel")
+        app.processEvents()
+        for oid in (
+            "editAiInput", "editAgentBackendCombo", "editApiSettingsBtn",
+            "editApiKeyInput", "editAiSelectBtn", "editAiEditBtn",
+            "editGroupCombo", "editReplaceGroupBtn", "editOpsScroll", "editPopupFooter",
+        ):
+            assert edit_win.findChild(QObject, oid) is not None, f"Missing QML objectName {oid!r}"
+
+        api_btn = edit_win.findChild(QObject, "editApiSettingsBtn")
+        api_key_in = edit_win.findChild(QObject, "editApiKeyInput")
+        add_kind = edit_win.findChild(QObject, "editAddKindCombo")
+        coord_combo = edit_win.findChild(QObject, "editCoordModeCombo")
+        ops_scroll = edit_win.findChild(QObject, "editOpsScroll")
+        footer = edit_win.findChild(QObject, "editPopupFooter")
+
+        edit_win.setProperty("showApiSettings", True)
+        add_kind.setProperty("currentIndex", 1)   # Molecule (ASE)
+        coord_combo.setProperty("currentIndex", 2)  # relative
+        edit_win.setProperty("height", 560)
+        app.processEvents()
+
+        secret = "sk-test-secret-never-leak-999"
+        api_key_in.setProperty("text", secret)
+        app.processEvents()
+        assert ctrl.agentApiKey == secret, "editApiKeyInput did not sync to ctrl.agentApiKey"
+        assert secret not in ctrl.cliCommand, "Secret API key leaked into CLI command!"
+        assert secret not in json.dumps(ctrl.build_config().to_serializable_dict())
+
+        # Cross-window sync: changing backend via requestAgentParse/requestRecipeStep updates editWin/selectionsWin/recipeWin
+        from unittest.mock import patch as _patch
+        ctrl.setProperty("agentBackend", "anthropic-api")
+        api_key_in.setProperty("text", secret)
+        app.processEvents()
+        assert ctrl.agentApiKey == secret
+        sel_win = win.findChild(QObject, "selectionsWin")
+        rec_win = win.findChild(QObject, "recipeWin")
+        assert str(sel_win.property("dAgentBackend")) == "anthropic-api"
+        assert str(rec_win.property("dBackend")) == "anthropic-api"
+        with _patch.object(gui._AgentParseWorker, "start", lambda self: None):
+            ctrl.requestAgentParse("metals cpk", "openai-api")
+        ctrl._is_parsing_agent = False
+        app.processEvents()
+        assert ctrl.agentBackend == "openai-api"
+        assert str(edit_win.property("dBackend")) == "openai-api", "editWin.dBackend did not sync on requestAgentParse"
+        assert str(sel_win.property("dAgentBackend")) == "openai-api"
+        assert str(rec_win.property("dBackend")) == "openai-api"
+        assert str(api_key_in.property("text")) == "", "editApiKeyInput retained previous provider key!"
+        ctrl.requestRecipeStep("bg white", "local")
+        app.processEvents()
+        assert str(edit_win.property("dBackend")) == "local", "editWin.dBackend did not sync on requestRecipeStep"
+        ctrl.setProperty("agentBackend", "auto")
+        app.processEvents()
+
+        assert float(ops_scroll.property("height")) > 0, (
+            f"editOpsScroll collapsed at height=560: h={ops_scroll.property('height')}"
+        )
+        footer_bottom = float(footer.property("y")) + float(footer.property("height"))
+        win_h = float(edit_win.property("height"))
+        # Account for ColumnLayout outer margin (12px)
+        content_item = footer.parent()
+        col_top = float(content_item.property("y")) if content_item is not None else 0.0
+        assert col_top + footer_bottom <= win_h + 1.0, (
+            f"editPopupFooter clipped at min height 560: bottom={col_top + footer_bottom} > win_h={win_h}"
+        )
+
+        # Clearing editable editGroupCombo must fail validation (no currentText fallback)
+        group_combo = edit_win.findChild(QObject, "editGroupCombo")
+        edit_query.setProperty("text", "index 4")
+        group_combo.setProperty("editText", "")
+        edit_win.setProperty("panelError", "")
+        before_g = len(_dops_list())
+        QMetaObject.invokeMethod(edit_win, "doQuickReplaceGroup")
+        app.processEvents()
+        assert len(_dops_list()) == before_g, "Empty editGroupCombo fell back to currentText!"
+        assert str(edit_win.property("panelError")) != ""
+
+        # Reset height/secret before multi-frame check
+        ctrl.setProperty("agentApiKey", "")
+        edit_win.setProperty("height", 760)
+        edit_win.setProperty("showApiSettings", False)
+        # Verify cancelEditAgent clears stuck aiInfo text
+        edit_win.setProperty("aiInfo", "Planning edit operation(s)...")
+        ctrl._is_parsing_edit_agent = True
+        ctrl.cancelEditAgent()
+        app.processEvents()
+        assert str(edit_win.property("aiInfo")) == "", "cancelEditAgent did not clear stuck aiInfo!"
+        app.processEvents()
+
         # Switch to multi-frame trajectory -> must not deadlock, banner visible, Clear All Ops works
         import time
 
@@ -660,6 +751,481 @@ def test_offscreen_qml_toolbar_edit_flow_and_multiframe() -> None:
         ctrl.shutdown()
         del engine
         app.processEvents()
+
+
+def _make_aniline_atoms() -> tuple[Atoms, int]:
+    """Build planar mono-substituted aniline C6H5-NH2; returns (atoms, para_h_1based)."""
+    r_cc = 1.40
+    r_ch = 1.09
+    syms: list[str] = []
+    pos: list[list[float]] = []
+    # Ring carbons: C1=ipso (at +x), C2/C6=ortho, C3/C5=meta, C4=para (at -x)
+    for k in range(6):
+        ang = k * (np.pi / 3.0)
+        syms.append("C")
+        pos.append([r_cc * np.cos(ang), r_cc * np.sin(ang), 0.0])
+    # NH2 on C1 (index 0)
+    syms.extend(["N", "H", "H"])
+    pos.extend([
+        [r_cc + 1.38, 0.0, 0.0],
+        [r_cc + 1.38 + 0.50, 0.87, 0.0],
+        [r_cc + 1.38 + 0.50, -0.87, 0.0],
+    ])
+    para_h_1based = -1
+    for k in range(1, 6):
+        ang = k * (np.pi / 3.0)
+        syms.append("H")
+        pos.append([(r_cc + r_ch) * np.cos(ang), (r_cc + r_ch) * np.sin(ang), 0.0])
+        if k == 3:
+            para_h_1based = len(syms)
+    return Atoms(symbols=syms, positions=pos, pbc=False), para_h_1based
+
+
+def test_replace_group_templates_dihedral_pbc_and_guards() -> None:
+    aniline, para_h_1 = _make_aniline_atoms()
+    expected_add = {"NH2": 3, "OH": 2, "CH3": 4, "NO2": 3, "COOH": 4, "CN": 2, "F": 1}
+    for grp, n_add in expected_add.items():
+        res = structure_edit.apply_structure_ops(
+            aniline,
+            [core.StructureOp(op="replace_group", query=f"index {para_h_1}", group=grp)],
+        )
+        assert len(res["atoms"]) == len(aniline) - 1 + n_add, f"Wrong atom count for {grp}"
+        assert len(res["deleted_ghosts"]) == 1 and res["deleted_ghosts"][0]["symbol"] == "H"
+        assert res["atom_statuses"].count("added") == n_add
+
+    # Dihedral rotation 0° vs 90° moves NH2 hydrogens out of ring plane
+    r0 = structure_edit.apply_structure_ops(
+        aniline,
+        [core.StructureOp(op="replace_group", query=f"index {para_h_1}", group="NH2", dihedral_deg=0.0)],
+    )["atoms"]
+    r90 = structure_edit.apply_structure_ops(
+        aniline,
+        [core.StructureOp(op="replace_group", query=f"index {para_h_1}", group="NH2", dihedral_deg=90.0)],
+    )["atoms"]
+    max_z_0 = float(np.max(np.abs(r0.positions[-2:, 2])))
+    max_z_90 = float(np.max(np.abs(r90.positions[-2:, 2])))
+    assert max_z_0 < 1e-4, f"Expected NH2 in ring plane at 0°, got max |z|={max_z_0}"
+    assert max_z_90 > 0.5, f"Expected NH2 out of ring plane at 90°, got max |z|={max_z_90}"
+
+    # External fragment file
+    with tempfile.TemporaryDirectory() as td:
+        frag_file = Path(td) / "oh_frag.xyz"
+        ase_write(str(frag_file), Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, -0.97]]))
+        rf = structure_edit.apply_structure_ops(
+            aniline,
+            [core.StructureOp(op="replace_group", query=f"index {para_h_1}", group=str(frag_file), group_source="file")],
+        )
+        assert len(rf["atoms"]) == len(aniline) + 1
+        assert rf["atom_statuses"].count("added") == 2
+
+    # Partial-PBC slab wrapping (wraps x/y, leaves z unwrapped)
+    slab = Atoms(
+        symbols=["C", "H"],
+        positions=[[0.2, 0.2, 22.0], [-0.89, 0.2, 22.0]],
+        cell=[10.0, 10.0, 30.0],
+        pbc=[True, True, False],
+    )
+    rs = structure_edit.apply_structure_ops(
+        slab,
+        [core.StructureOp(op="replace_group", query="index 2", group="NH2", wrap=True)],
+    )["atoms"]
+    n_pos = rs.positions[1]
+    assert 0.0 <= n_pos[0] < 10.0 and 0.0 <= n_pos[1] < 10.0
+    assert abs(n_pos[2] - 22.0) < 1e-4, f"Partial PBC wrapped z incorrectly: {n_pos}"
+
+    # UiO66-para.cif index 466 -> NH2
+    uio_para = REPO_ROOT / "examples" / "mofs" / "UiO66-para.cif"
+    uio = ase_read(str(uio_para), index=0)
+    ru = structure_edit.apply_structure_ops(
+        uio,
+        [core.StructureOp(op="replace_group", query="index 466", group="NH2")],
+    )
+    assert len(ru["atoms"]) == len(uio) + 2
+    assert len(ru["deleted_ghosts"]) == 1 and ru["deleted_ghosts"][0]["orig_index"] == 465
+
+    # Reject CN==0, CN>1, and anchor-in-matched
+    isolated = Atoms("CH", positions=[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], pbc=False)
+    for bad_atoms, bad_q, msg in (
+        (isolated, "index 2", "CN==0"),
+        (aniline, "index 1", "CN>1"),
+        (aniline, f"index 4,{para_h_1}", "anchor in matched"),
+    ):
+        try:
+            structure_edit.apply_structure_ops(
+                bad_atoms,
+                [core.StructureOp(op="replace_group", query=bad_q, group="NH2")],
+            )
+            raise AssertionError(f"Expected ValueError for {msg}")
+        except ValueError:
+            pass
+
+
+def test_replace_group_cli_spec_roundtrip() -> None:
+    op = core.StructureOp(
+        op="replace_group",
+        query="index 466",
+        group="NH2",
+        group_source="builtin",
+        dihedral_deg=33.12345678,
+        wrap=False,
+    )
+    fmt = structure_edit.format_cli_edit_spec(op)
+    assert fmt.startswith("replace-group: index 466 -> NH2")
+    parsed = structure_edit.parse_cli_edit_spec(fmt)
+    rebuilt = core.StructureOp.model_validate(parsed)
+    assert rebuilt.op == "replace_group"
+    assert rebuilt.query == "index 466"
+    assert rebuilt.group == "NH2"
+    assert rebuilt.group_source == "builtin"
+    assert abs(rebuilt.dihedral_deg - 33.12345678) < 1e-8
+    assert rebuilt.wrap is False
+
+
+def test_topology_summary_uio66_para_and_aniline() -> None:
+    uio_para = REPO_ROOT / "examples" / "mofs" / "UiO66-para.cif"
+    uio = ase_read(str(uio_para), index=0)
+    summary_u = structure_edit.build_structure_topology_summary(uio, max_rings=24, max_chars=6000)
+    assert len(summary_u) <= 6000
+    assert "Rings discovered: 25" in summary_u, f"Expected all 25 rings discovered:\n{summary_u}"
+    assert "N#464" in summary_u
+    assert "H#463" in summary_u and "H#465" in summary_u
+    assert "H#466" in summary_u and "H#468" in summary_u
+    assert "O#467" in summary_u
+
+    aniline, para_h_1 = _make_aniline_atoms()
+    summary_a = structure_edit.build_structure_topology_summary(aniline)
+    assert f"para=H#{para_h_1}" in summary_a, f"Missing para=H#{para_h_1} in:\n{summary_a}"
+
+    # Meta-dicarboxylate (isophthalate) must NOT be mislabeled as "symmetric 2-carboxylate (no para-H)"
+    r_cc = 1.40
+    syms_iso: list[str] = []
+    pos_iso: list[list[float]] = []
+    for k in range(6):
+        ang = k * (np.pi / 3.0)
+        syms_iso.append("C")
+        pos_iso.append([r_cc * np.cos(ang), r_cc * np.sin(ang), 0.0])
+    # Carboxylates at C1 (k=0) and C3 (k=2) -> meta!
+    for k in (0, 2):
+        ang = k * (np.pi / 3.0)
+        ux, uy = np.cos(ang), np.sin(ang)
+        px, py = -uy, ux
+        cx, cy = (r_cc + 1.48) * ux, (r_cc + 1.48) * uy
+        syms_iso.extend(["C", "O", "O"])
+        pos_iso.extend([
+            [cx, cy, 0.0],
+            [cx + 0.63 * ux + 1.08 * px, cy + 0.63 * uy + 1.08 * py, 0.0],
+            [cx + 0.63 * ux - 1.08 * px, cy + 0.63 * uy - 1.08 * py, 0.0],
+        ])
+    for k in (1, 3, 4, 5):
+        ang = k * (np.pi / 3.0)
+        syms_iso.append("H")
+        pos_iso.append([(r_cc + 1.09) * np.cos(ang), (r_cc + 1.09) * np.sin(ang), 0.0])
+    iso_atoms = Atoms(symbols=syms_iso, positions=pos_iso, pbc=False)
+    summary_iso = structure_edit.build_structure_topology_summary(iso_atoms)
+    assert "no para-H" not in summary_iso, f"Meta-dicarboxylate mislabeled as no para-H:\n{summary_iso}"
+    assert "para=H#" in summary_iso, f"Expected para-H annotation for isophthalate:\n{summary_iso}"
+
+
+def test_anthropic_api_creds_isolation_and_redaction() -> None:
+    import io
+    import urllib.error
+    from unittest.mock import patch
+    from render_atoms import selections, gui
+
+    captured: list[tuple[str, dict[str, str], dict[str, object]]] = []
+
+    class _FakeResp:
+        def __init__(self, body: dict) -> None:
+            self._data = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=20.0):
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        captured.append((req.full_url, hdrs, json.loads(req.data.decode("utf-8"))))
+        return _FakeResp({
+            "content": [{"type": "text", "text": '{"rules": [{"query": "metals", "polyhedron": true}]}'}],
+        })
+
+    secret = "sk-ant-mock-secret-12345"
+    old_env = {k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")}
+    try:
+        for k in old_env:
+            os.environ.pop(k, None)
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = selections._call_api_backend(
+                "anthropic-api",
+                "show metals",
+                expected_key="rules",
+                runtime_creds={"api_key": secret, "model": "claude-test-model", "base_url": "https://mock.anthropic.local"},
+            )
+        assert res["rules"][0]["query"] == "metals"
+        assert "ANTHROPIC_API_KEY" not in os.environ
+        assert len(captured) == 1
+        url, hdrs, payload = captured[0]
+        assert url == "https://mock.anthropic.local/v1/messages"
+        assert hdrs.get("x-api-key") == secret
+        assert hdrs.get("anthropic-version") == "2023-06-01"
+        assert payload["model"] == "claude-test-model"
+
+        # Secret & query-string redaction on HTTPError / URLError
+        def _fail_urlopen(req, timeout=20.0):
+            raise urllib.error.URLError(f"boom with {secret} at {req.full_url}")
+
+        with patch("urllib.request.urlopen", side_effect=_fail_urlopen):
+            try:
+                selections._http_post_json(
+                    f"https://example.com/v1?key={secret}",
+                    {"x": 1},
+                    {},
+                    redact_secrets=(secret,),
+                )
+                raise AssertionError("Expected ValueError on URLError")
+            except ValueError as exc:
+                assert exc.__cause__ is None, "Unredacted exception chained via __cause__!"
+                msg = str(exc)
+                assert secret not in msg, f"Secret leaked in error message: {msg}"
+                assert "?key=" not in msg, f"Query string leaked in error message: {msg}"
+
+        # Unrelated provider api_key must NOT misroute 'claude' / 'gemini' alias
+        with patch.object(selections, "_find_cli_binary", return_value="/usr/bin/fake"):
+            assert selections._normalize_backend_name(
+                "claude",
+                runtime_creds={"provider": "openai-api", "api_key": "sk-openai-only"},
+            ) == "claude-cli"
+            assert selections._normalize_backend_name(
+                "gemini",
+                runtime_creds={"provider": "anthropic-api", "api_key": "sk-ant-only"},
+            ) == "gemini-cli"
+
+        # Cross-provider isolation: auto must pass runtime_creds=None
+        seen_creds: list[object] = []
+        orig_inv = selections._invoke_external_backend
+
+        def _spy_inv(backend, prompt, runtime_creds=None):
+            seen_creds.append((backend, runtime_creds))
+            return [{"query": "metals", "enabled": True}]
+
+        os.environ["OPENAI_API_KEY"] = "sk-env-openai"
+        with patch.object(selections, "_invoke_external_backend", side_effect=_spy_inv):
+            selections.parse_agent_instruction(
+                "something non-local xyzzy",
+                ctx=None,
+                backend="auto",
+                runtime_creds={"api_key": secret, "model": "claude-only", "base_url": "https://mock.anthropic.local"},
+            )
+        assert seen_creds and all(c is None for _, c in seen_creds), (
+            f"auto mode leaked runtime_creds: {seen_creds}"
+        )
+
+        # In-memory GUI creds never leak to config dict, CLI string, or another backend
+        ctrl = gui.RenderController(core.RenderConfig(input_file=str(MOF5)))
+        ctrl.setProperty("agentBackend", "anthropic-api")
+        ctrl.setProperty("agentApiKey", secret)
+        assert ctrl.agentApiKey == secret
+        assert secret not in ctrl.cliCommand
+        assert secret not in json.dumps(ctrl.build_config().to_serializable_dict())
+        ctrl.setProperty("agentBackend", "openai-api")
+        assert ctrl.agentApiKey == "", "Switching backend leaked previous provider API key!"
+        assert ctrl._get_runtime_creds("openai-api") == {}
+        ctrl.shutdown()
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_edit_agent_local_and_stub_cli_and_clear_ops() -> None:
+    import stat
+
+    aniline, para_h_1 = _make_aniline_atoms()
+    uio_para = REPO_ROOT / "examples" / "mofs" / "UiO66-para.cif"
+    uio = ase_read(str(uio_para), index=0)
+
+    # Local mode="select" MUST reject semantic NL (must NOT silently match "linkers")
+    try:
+        structure_edit.parse_edit_agent_instruction(
+            "select the para hydrogen in the linker",
+            uio,
+            mode="select",
+            backend="local",
+            allow_llm=False,
+        )
+        raise AssertionError("Expected local mode='select' to reject semantic phrase")
+    except ValueError:
+        pass
+
+    # Local mode="select" accepts strict DSL
+    loc_sel = structure_edit.parse_edit_agent_instruction(
+        f"index {para_h_1}",
+        aniline,
+        mode="select",
+        backend="local",
+        allow_llm=False,
+    )
+    assert loc_sel["count"] == 1 and loc_sel["indices"] == [para_h_1 - 1]
+
+    # Stub CLI agent for mode="select", mode="edit" (replace_group + substitute), and clear_ops dry-run
+    with tempfile.TemporaryDirectory() as td:
+        stub = Path(td) / "stub_claude.py"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "prompt = ' '.join(sys.argv[1:])\n"
+            "if 'atom-selection request' in prompt:\n"
+            f"    out = {{'query': 'index {para_h_1}', 'explanation': 'para H on aniline'}}\n"
+            "elif 'CLEAR_TEST' in prompt:\n"
+            "    out = {'ops': [{'op': 'delete', 'query': 'index 1'}], 'clear_ops': True, 'explanation': 'reset and delete 1'}\n"
+            "else:\n"
+            f"    out = {{'ops': [{{'op': 'replace_group', 'query': 'index {para_h_1}', 'group': 'NH2'}}], 'clear_ops': False, 'explanation': 'add NH2 at para'}}\n"
+            "print(json.dumps({'structured_output': out}))\n",
+            encoding="utf-8",
+        )
+        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+        old_bin = os.environ.get("RENDER_ATOMS_CLAUDE_CLI_BIN")
+        os.environ["RENDER_ATOMS_CLAUDE_CLI_BIN"] = str(stub)
+        try:
+            rs = structure_edit.parse_edit_agent_instruction(
+                "select the para hydrogen",
+                aniline,
+                mode="select",
+                backend="claude-cli",
+            )
+            assert rs["source"] == "claude-cli" and rs["indices"] == [para_h_1 - 1]
+
+            re_op = structure_edit.parse_edit_agent_instruction(
+                "replace para H with NH2",
+                aniline,
+                mode="edit",
+                backend="claude-cli",
+            )
+            assert re_op["ops"][0]["op"] == "replace_group" and re_op["ops"][0]["group"] == "NH2"
+
+            # clear_ops=True dry-run uses base_atoms (so deleting index 1 succeeds even if cur_atoms differs)
+            cur_shrunk = aniline[2:]
+            rc = structure_edit.parse_edit_agent_instruction(
+                "CLEAR_TEST",
+                cur_shrunk,
+                mode="edit",
+                backend="claude-cli",
+                base_atoms=aniline,
+            )
+            assert rc["clear_ops"] is True and rc["ops"][0]["op"] == "delete"
+        finally:
+            if old_bin is None:
+                os.environ.pop("RENDER_ATOMS_CLAUDE_CLI_BIN", None)
+            else:
+                os.environ["RENDER_ATOMS_CLAUDE_CLI_BIN"] = old_bin
+
+
+def test_recipe_replace_precedence_and_cli_do() -> None:
+    cfg = core.RenderConfig()
+    cases = [
+        ("replace index 466 with Nitrogen", "substitute", "element", "N"),
+        ("replace index 466 with NH2", "replace_group", "group", "NH2"),
+        ("replace index 466 with CN", "replace_group", "group", "CN"),
+        ("replace index 466 with cn", "replace_group", "group", "CN"),
+        ("replace index 466 with Cn", "substitute", "element", "Cn"),
+        ("replace index 466 with F", "substitute", "element", "F"),
+        ("replace index 466 with -F", "replace_group", "group", "F"),
+        ("replace index 466 with fluoro", "replace_group", "group", "F"),
+        ("replace index 466 with chloro", "replace_group", "group", "Cl"),
+        ("replace index 466 with bromo", "replace_group", "group", "Br"),
+        ("replace index 466 with iodo", "replace_group", "group", "I"),
+    ]
+    for instr, exp_op, field, exp_val in cases:
+        res = recipe.compile_recipe_instruction(instr, cfg, allow_llm=False)
+        op_d = res["step"]["patch"]["structure_ops_append"][0]
+        assert op_d["op"] == exp_op and op_d[field] == exp_val, (
+            f"{instr!r} -> {op_d}, expected {exp_op} {field}={exp_val}"
+        )
+
+    cli_bin = str(Path(sys.executable).parent / "render-atoms")
+    uio_para = REPO_ROOT / "examples" / "mofs" / "UiO66-para.cif"
+    with tempfile.TemporaryDirectory() as td:
+        out1 = Path(td) / "uio_rg.cif"
+        out2 = Path(td) / "uio_do.cif"
+        p1 = subprocess.run(
+            [
+                cli_bin,
+                str(uio_para),
+                "--edit", "replace-group: index 466 -> NH2; dihedral=0",
+                "--save-structure", str(out1),
+                "--no-svg-only",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p1.returncode == 0, f"CLI replace-group failed: {p1.stderr}\n{p1.stdout}"
+        assert out1.is_file() and len(ase_read(str(out1), index=0)) == len(ase_read(str(uio_para), index=0)) + 2
+
+        p2 = subprocess.run(
+            [
+                cli_bin,
+                str(uio_para),
+                "--frame", "0",
+                "--do", "replace index 466 with NH2",
+                "--save-structure", str(out2),
+                "--no-svg-only",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p2.returncode == 0, f"CLI --do --frame 0 failed: {p2.stderr}\n{p2.stdout}"
+        assert out2.is_file() and len(ase_read(str(out2), index=0)) == len(ase_read(str(uio_para), index=0)) + 2
+
+        # Broken prior op must NOT abort CLI --do "clear edits"
+        out3 = Path(td) / "uio_clear.cif"
+        p3 = subprocess.run(
+            [
+                cli_bin,
+                str(uio_para),
+                "--edit", "delete: index 99999",
+                "--do", "clear edits",
+                "--save-structure", str(out3),
+                "--no-svg-only",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert p3.returncode == 0, f"CLI --do clear edits failed on broken prior op: {p3.stderr}\n{p3.stdout}"
+        assert out3.is_file() and len(ase_read(str(out3), index=0)) == len(ase_read(str(uio_para), index=0))
+
+
+def test_vtk_replace_group_diff_pixels() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from render_atoms import vtk_preview
+
+    if not vtk_preview.VTK_AVAILABLE:
+        return
+    uio_para = REPO_ROOT / "examples" / "mofs" / "UiO66-para.cif"
+    ren = vtk_preview.VtkStructureRenderer()
+    try:
+        cfg_rg = core.RenderConfig(
+            input_file=str(uio_para),
+            width=320,
+            height=240,
+            structure_ops=[core.StructureOp(op="replace_group", query="index 466", group="NH2")],
+        )
+        img_on, *_ = ren.render_qimage(cfg_rg, frame_index=0, max_dim=320, viewport_size=(320, 240), show_diff=True)
+        img_off, *_ = ren.render_qimage(cfg_rg, frame_index=0, max_dim=320, viewport_size=(320, 240), show_diff=False)
+        assert img_on.size() == img_off.size()
+        assert bytes(img_on.constBits()) != bytes(img_off.constBits()), "replace_group diff overlay produced no pixel change"
+        assert ren.last_edit_hud["active"] is True
+    finally:
+        ren.close()
 
 
 if __name__ == "__main__":

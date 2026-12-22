@@ -64,6 +64,268 @@ def _op_to_dict(op: Any) -> dict[str, Any]:
     raise ValueError(f"Unsupported StructureOp object: {type(op).__name__}")
 
 
+_CURATED_GROUPS = (
+    "NH2",
+    "OH",
+    "CH3",
+    "NO2",
+    "COOH",
+    "CN",
+    "CHO",
+    "OCH3",
+    "CF3",
+    "SH",
+    "SO3H",
+    "F",
+    "Cl",
+    "Br",
+    "I",
+)
+
+# Canonical 3D functional-group templates:
+# - atom 0 is always the attachment atom at (0, 0, 0)
+# - substituent extends along +z
+# - planar groups lie in the x-z plane so dihedral_deg=0 aligns with an anchor ring plane
+BUILTIN_FUNCTIONAL_GROUPS: dict[str, list[tuple[str, tuple[float, float, float]]]] = {
+    "NH2": [
+        ("N", (0.0, 0.0, 0.0)),
+        ("H", (0.87, 0.0, 0.50)),
+        ("H", (-0.87, 0.0, 0.50)),
+    ],
+    "OH": [
+        ("O", (0.0, 0.0, 0.0)),
+        ("H", (0.91, 0.0, 0.31)),
+    ],
+    "CH3": [
+        ("C", (0.0, 0.0, 0.0)),
+        ("H", (1.03, 0.0, 0.36)),
+        ("H", (-0.515, 0.892, 0.36)),
+        ("H", (-0.515, -0.892, 0.36)),
+    ],
+    "NO2": [
+        ("N", (0.0, 0.0, 0.0)),
+        ("O", (1.08, 0.0, 0.58)),
+        ("O", (-1.08, 0.0, 0.58)),
+    ],
+    "COOH": [
+        ("C", (0.0, 0.0, 0.0)),
+        ("O", (1.04, 0.0, 0.60)),
+        ("O", (-1.18, 0.0, 0.68)),
+        ("H", (-1.06, 0.0, 1.64)),
+    ],
+    "CN": [
+        ("C", (0.0, 0.0, 0.0)),
+        ("N", (0.0, 0.0, 1.16)),
+    ],
+    "CHO": [
+        ("C", (0.0, 0.0, 0.0)),
+        ("O", (1.05, 0.0, 0.61)),
+        ("H", (-0.94, 0.0, 0.54)),
+    ],
+    "OCH3": [
+        ("O", (0.0, 0.0, 0.0)),
+        ("C", (1.35, 0.0, 0.45)),
+        ("H", (1.35, 0.0, 1.54)),
+        ("H", (1.86, 0.89, 0.09)),
+        ("H", (1.86, -0.89, 0.09)),
+    ],
+    "CF3": [
+        ("C", (0.0, 0.0, 0.0)),
+        ("F", (1.27, 0.0, 0.45)),
+        ("F", (-0.635, 1.10, 0.45)),
+        ("F", (-0.635, -1.10, 0.45)),
+    ],
+    "SH": [
+        ("S", (0.0, 0.0, 0.0)),
+        ("H", (1.33, 0.0, 0.14)),
+    ],
+    "SO3H": [
+        ("S", (0.0, 0.0, 0.0)),
+        ("O", (1.37, 0.0, 0.48)),
+        ("O", (-0.685, 1.186, 0.48)),
+        ("O", (-0.75, -1.30, 0.53)),
+        ("H", (-0.50, -1.65, 1.40)),
+    ],
+    "F": [("F", (0.0, 0.0, 0.0))],
+    "Cl": [("Cl", (0.0, 0.0, 0.0))],
+    "Br": [("Br", (0.0, 0.0, 0.0))],
+    "I": [("I", (0.0, 0.0, 0.0))],
+}
+
+_GROUP_ALIASES: dict[str, str] = {
+    "amino": "NH2",
+    "amine": "NH2",
+    "hydroxyl": "OH",
+    "hydroxy": "OH",
+    "methyl": "CH3",
+    "nitro": "NO2",
+    "carboxyl": "COOH",
+    "carboxylic": "COOH",
+    "cyano": "CN",
+    "nitrile": "CN",
+    "formyl": "CHO",
+    "aldehyde": "CHO",
+    "methoxy": "OCH3",
+    "trifluoromethyl": "CF3",
+    "thiol": "SH",
+    "mercapto": "SH",
+    "sulfonic": "SO3H",
+    "sulphonic": "SO3H",
+    "fluoro": "F",
+    "chloro": "Cl",
+    "bromo": "Br",
+    "iodo": "I",
+}
+
+ELEMENT_NAME_TO_SYMBOL: dict[str, str] = {
+    "hydrogen": "H", "helium": "He", "lithium": "Li", "beryllium": "Be",
+    "boron": "B", "carbon": "C", "nitrogen": "N", "oxygen": "O",
+    "fluorine": "F", "neon": "Ne", "sodium": "Na", "magnesium": "Mg",
+    "aluminum": "Al", "aluminium": "Al", "silicon": "Si", "phosphorus": "P",
+    "sulfur": "S", "sulphur": "S", "chlorine": "Cl", "argon": "Ar",
+    "potassium": "K", "calcium": "Ca", "scandium": "Sc", "titanium": "Ti",
+    "vanadium": "V", "chromium": "Cr", "manganese": "Mn", "iron": "Fe",
+    "cobalt": "Co", "nickel": "Ni", "copper": "Cu", "zinc": "Zn",
+    "gallium": "Ga", "germanium": "Ge", "arsenic": "As", "selenium": "Se",
+    "bromine": "Br", "krypton": "Kr", "rubidium": "Rb", "strontium": "Sr",
+    "yttrium": "Y", "zirconium": "Zr", "niobium": "Nb", "molybdenum": "Mo",
+    "technetium": "Tc", "ruthenium": "Ru", "rhodium": "Rh", "palladium": "Pd",
+    "silver": "Ag", "cadmium": "Cd", "indium": "In", "tin": "Sn",
+    "antimony": "Sb", "tellurium": "Te", "iodine": "I", "xenon": "Xe",
+    "cesium": "Cs", "caesium": "Cs", "barium": "Ba", "lanthanum": "La",
+    "cerium": "Ce", "praseodymium": "Pr", "neodymium": "Nd", "promethium": "Pm",
+    "samarium": "Sm", "europium": "Eu", "gadolinium": "Gd", "terbium": "Tb",
+    "dysprosium": "Dy", "holmium": "Ho", "erbium": "Er", "thulium": "Tm",
+    "ytterbium": "Yb", "lutetium": "Lu", "hafnium": "Hf", "tantalum": "Ta",
+    "tungsten": "W", "rhenium": "Re", "osmium": "Os", "iridium": "Ir",
+    "platinum": "Pt", "gold": "Au", "mercury": "Hg", "thallium": "Tl",
+    "lead": "Pb", "bismuth": "Bi", "polonium": "Po", "astatine": "At",
+    "radon": "Rn", "francium": "Fr", "radium": "Ra", "actinium": "Ac",
+    "thorium": "Th", "protactinium": "Pa", "uranium": "U", "neptunium": "Np",
+    "plutonium": "Pu", "americium": "Am", "curium": "Cm", "berkelium": "Bk",
+    "californium": "Cf", "copernicium": "Cn",
+}
+
+_EDIT_SELECT_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "explanation": {"type": "string"},
+    },
+    "required": ["query"],
+}
+
+_EDIT_OPS_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ops": {"type": "array", "items": {"type": "object"}},
+        "clear_ops": {"type": "boolean"},
+        "explanation": {"type": "string"},
+    },
+    "required": ["ops"],
+}
+
+
+def list_builtin_functional_groups() -> list[str]:
+    """Return canonical built-in functional group names in curated order."""
+    return list(_CURATED_GROUPS)
+
+
+def resolve_functional_group(name: str) -> str | None:
+    """Resolve a functional-group formula or alias (optional leading '-') to its canonical key."""
+    raw = str(name or "").strip().lstrip("-").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in _GROUP_ALIASES:
+        return _GROUP_ALIASES[low]
+    for key in BUILTIN_FUNCTIONAL_GROUPS:
+        if key.lower() == low:
+            return key
+    return None
+
+
+def resolve_element_or_name(token: str) -> str | None:
+    """Resolve a 1-2 letter element symbol or common English element name to a symbol."""
+    raw = str(token or "").strip()
+    if not raw or not raw.isalpha():
+        return None
+    low = raw.lower()
+    if low in ELEMENT_NAME_TO_SYMBOL:
+        return ELEMENT_NAME_TO_SYMBOL[low]
+    if len(raw) <= 2:
+        try:
+            return validate_element_symbol(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def load_functional_group_template(group: str, source: str = "auto") -> tuple[list[str], Any]:
+    """Load a functional-group template with atom 0 at origin and substituent along +z."""
+    import numpy as np
+    from ase.io import read as ase_read
+
+    name = str(group or "").strip()
+    if not name:
+        raise ValueError("Functional group name or file path must not be empty.")
+    src = str(source or "auto").strip().lower()
+    if src not in ("auto", "builtin", "file"):
+        raise ValueError(f"Invalid group_source {source!r}; expected 'auto', 'builtin', or 'file'.")
+
+    if src == "auto":
+        src = "file" if Path(name).expanduser().is_file() else "builtin"
+
+    if src == "builtin":
+        canon = resolve_functional_group(name)
+        if canon is None:
+            raise ValueError(
+                f"Unknown built-in functional group {name!r}. "
+                f"Available: {', '.join(_CURATED_GROUPS)}."
+            )
+        tpl = BUILTIN_FUNCTIONAL_GROUPS[canon]
+        syms = [el for el, _ in tpl]
+        pos = np.array([coords for _, coords in tpl], dtype=float)
+        return syms, pos
+
+    p = Path(name).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Functional group fragment file not found: {p}")
+    loaded = ase_read(str(p), index=0)
+    atoms = loaded[0] if isinstance(loaded, list) else loaded
+    if len(atoms) == 0:
+        raise ValueError(f"Functional group file {p} contains zero atoms.")
+    syms = atoms.get_chemical_symbols()
+    pos = np.array(atoms.get_positions(), dtype=float)
+    pos = pos - pos[0][None, :]
+    if len(pos) > 1:
+        mean_vec = np.mean(pos[1:], axis=0)
+        v_norm = float(np.linalg.norm(mean_vec))
+        if v_norm > 1e-6:
+            src_u = mean_vec / v_norm
+            dst_u = np.array([0.0, 0.0, 1.0], dtype=float)
+            dot = float(np.clip(np.dot(src_u, dst_u), -1.0, 1.0))
+            if dot < -1.0 + 1e-7:
+                # 180-degree rotation around [1, 0, 0]
+                pos[:, 1] = -pos[:, 1]
+                pos[:, 2] = -pos[:, 2]
+            elif dot < 1.0 - 1e-7:
+                axis = np.cross(src_u, dst_u)
+                axis_n = float(np.linalg.norm(axis))
+                if axis_n > 1e-8:
+                    k = axis / axis_n
+                    sin_t = axis_n
+                    cos_t = dot
+                    kx = np.array([
+                        [0.0, -k[2], k[1]],
+                        [k[2], 0.0, -k[0]],
+                        [-k[1], k[0], 0.0],
+                    ], dtype=float)
+                    rot = np.eye(3) + sin_t * kx + (1.0 - cos_t) * (kx @ kx)
+                    pos = pos @ rot.T
+    return syms, pos
+
+
 def validate_element_symbol(sym: str) -> str:
     """Validate and normalize a chemical element symbol via ase.data.atomic_numbers."""
     from ase.data import atomic_numbers
@@ -210,6 +472,11 @@ def format_op_summary(op: Any) -> str:
         return f"Delete {query}"
     if kind == "substitute":
         return f"Substitute {query} -> {element}"
+    if kind == "replace_group":
+        grp = str(d.get("group") or "")
+        dih = float(d.get("dihedral_deg") or 0.0)
+        suffix = f" (dihedral={dih:g}°)" if abs(dih) > 1e-9 else ""
+        return f"Replace {query} -> {grp}{suffix}"
     if kind == "add_atom":
         return f"Add {element} @ ({x:g}, {y:g}, {z:g}) {mode_tag}"
     if kind == "add_molecule":
@@ -333,6 +600,122 @@ def apply_structure_ops(
                 else:
                     meta["status"] = "substituted"
             atoms.set_chemical_symbols(syms)
+
+        elif op_kind == "replace_group":
+            query = str(d.get("query") or "").strip()
+            if not query:
+                raise ValueError("replace_group operation requires a non-empty query.")
+            grp = str(d.get("group") or "").strip()
+            grp_src = str(d.get("group_source") or "auto").strip().lower()
+            dihedral_deg = float(d.get("dihedral_deg") or 0.0)
+            if not math.isfinite(dihedral_deg):
+                raise ValueError("replace_group dihedral_deg must be a finite number.")
+            tpl_syms, tpl_local_pos = load_functional_group_template(grp, source=grp_src)
+            ctx = build_home_selection_context(atoms, bond_scale=bond_scale)
+            matched = sorted(selections.evaluate_selection(query, ctx))
+            if not matched:
+                raise ValueError(f"replace_group query matched 0 atoms: {query!r}.")
+            if len(matched) >= len(atoms):
+                raise ValueError("Cannot replace all atoms in the structure with replace_group.")
+
+            matched_set = set(matched)
+            cur_pos = np.array(atoms.get_positions(), dtype=float)
+            cur_z = atoms.get_atomic_numbers()
+            inv_cell = np.linalg.inv(cell) if has_cell else None
+
+            def _min_image_vec(a_idx: int, b_idx: int) -> np.ndarray:
+                dv = cur_pos[b_idx] - cur_pos[a_idx]
+                if has_cell and inv_cell is not None:
+                    df = dv @ inv_cell
+                    df = df - np.where(pbc, np.round(df), 0.0)
+                    dv = df @ cell
+                return dv
+
+            z_attach = int(Atoms([tpl_syms[0]]).get_atomic_numbers()[0])
+            dih_rad = math.radians(dihedral_deg)
+            cos_d = math.cos(dih_rad)
+            sin_d = math.sin(dih_rad)
+            do_wrap = bool(d.get("wrap", True)) and has_cell and inv_cell is not None
+
+            placed_syms: list[str] = []
+            placed_pos_blocks: list[np.ndarray] = []
+
+            for idx in matched:
+                nbrs = ctx.adj[idx]
+                if len(nbrs) != 1:
+                    raise ValueError(
+                        f"replace_group requires terminal atoms (CN=1); atom #{idx + 1} "
+                        f"({ctx.symbols[idx]}) has coordination number {len(nbrs)}."
+                    )
+                anchor = next(iter(nbrs))
+                if anchor in matched_set:
+                    raise ValueError(
+                        f"replace_group cannot replace atom #{idx + 1} and its anchor #{anchor + 1} simultaneously."
+                    )
+                vec = _min_image_vec(anchor, idx)
+                v_len = float(np.linalg.norm(vec))
+                if v_len <= 1e-6:
+                    raise ValueError(
+                        f"Degenerate bond vector between anchor #{anchor + 1} and atom #{idx + 1}."
+                    )
+                u_axis = vec / v_len
+
+                other = sorted(n for n in ctx.adj[anchor] if n != idx)
+                e2: np.ndarray | None = None
+                if len(other) >= 2:
+                    v1 = _min_image_vec(anchor, other[0])
+                    v2 = _min_image_vec(anchor, other[1])
+                    n_plane = np.cross(v1, v2)
+                    n_proj = n_plane - float(np.dot(n_plane, u_axis)) * u_axis
+                    n_norm = float(np.linalg.norm(n_proj))
+                    if n_norm > 1e-4:
+                        e2 = n_proj / n_norm
+                if e2 is None:
+                    ref = np.array([1.0, 0.0, 0.0], dtype=float)
+                    if abs(float(np.dot(ref, u_axis))) > 0.9:
+                        ref = np.array([0.0, 1.0, 0.0], dtype=float)
+                    proj = ref - float(np.dot(ref, u_axis)) * u_axis
+                    e2 = proj / float(np.linalg.norm(proj))
+                e1 = np.cross(e2, u_axis)
+                e1 = e1 / float(np.linalg.norm(e1))
+                # Ensure right-handed basis (e1 x e2 == u_axis)
+                if float(np.dot(np.cross(e1, e2), u_axis)) < 0.0:
+                    e1 = -e1
+                e1_r = cos_d * e1 + sin_d * e2
+                e2_r = -sin_d * e1 + cos_d * e2
+                basis = np.vstack([e1_r, e2_r, u_axis])
+
+                d_bond = float(covalent_radii[int(cur_z[anchor])] + covalent_radii[z_attach])
+                attach_pos = cur_pos[anchor] + d_bond * u_axis
+                placed = attach_pos[None, :] + tpl_local_pos @ basis
+                if do_wrap and inv_cell is not None:
+                    fc = attach_pos @ inv_cell
+                    shift_vec = np.where(pbc, -np.floor(fc), 0.0) @ cell
+                    placed = placed + shift_vec[None, :]
+                placed_syms.extend(tpl_syms)
+                placed_pos_blocks.append(placed)
+
+            for idx in matched:
+                meta = atom_meta[idx]
+                if meta["orig_index"] is not None:
+                    deleted_ghosts.append({
+                        "symbol": meta["orig_symbol"],
+                        "pos": list(meta["orig_pos"]),
+                        "orig_index": int(meta["orig_index"]),
+                    })
+            keep_indices = [i for i in range(len(atoms)) if i not in matched_set]
+            atoms = atoms[keep_indices]
+            atom_meta = [atom_meta[i] for i in keep_indices]
+
+            if placed_syms:
+                atoms += Atoms(symbols=placed_syms, positions=np.vstack(placed_pos_blocks))
+                for _ in placed_syms:
+                    atom_meta.append({
+                        "orig_index": None,
+                        "orig_symbol": None,
+                        "orig_pos": None,
+                        "status": "added",
+                    })
 
         elif op_kind in ("add_atom", "add_molecule"):
             raw_pos = d.get("position")
@@ -574,6 +957,41 @@ def parse_cli_edit_spec(spec: str) -> dict[str, Any]:
             "query": q_part.strip(),
             "element": validate_element_symbol(el_part.strip()),
         }
+    elif verb == "replace-group":
+        if "->" not in body:
+            raise ValueError(
+                f"Invalid replace-group spec {spec!r}; expected "
+                "'replace-group: <query> -> <GROUP>[; dihedral=DEG][; source=auto|builtin|file][; nowrap]'."
+            )
+        q_part, rest = body.rsplit("->", 1)
+        parts = [p.strip() for p in rest.split(";") if p.strip()]
+        if not parts:
+            raise ValueError(f"Missing target group in replace-group spec {spec!r}.")
+        group_name = parts[0]
+        group_source = "auto"
+        dihedral_deg = 0.0
+        wrap = True
+        for tok in parts[1:]:
+            low_tok = tok.lower()
+            if low_tok == "nowrap":
+                wrap = False
+            elif low_tok.startswith("dihedral="):
+                dihedral_deg = float(tok.split("=", 1)[1].strip())
+            elif low_tok.startswith("source="):
+                src_val = tok.split("=", 1)[1].strip().lower()
+                if src_val not in ("auto", "builtin", "file"):
+                    raise ValueError(f"Invalid source={src_val!r} in {spec!r}.")
+                group_source = src_val
+            else:
+                raise ValueError(f"Unrecognized option {tok!r} in --edit spec {spec!r}.")
+        op_dict = {
+            "op": "replace_group",
+            "query": q_part.strip(),
+            "group": group_name,
+            "group_source": group_source,
+            "dihedral_deg": dihedral_deg,
+            "wrap": wrap,
+        }
     elif verb in ("add-atom", "add-mol"):
         if "@" not in body:
             raise ValueError(f"Invalid {verb} spec {spec!r}; expected '{verb}: <target> @ x,y,z ...'.")
@@ -672,7 +1090,7 @@ def parse_cli_edit_spec(spec: str) -> dict[str, Any]:
             }
     else:
         raise ValueError(
-            f"Unknown --edit verb {verb!r}; expected delete, substitute, add-atom, or add-mol."
+            f"Unknown --edit verb {verb!r}; expected delete, substitute, replace-group, add-atom, or add-mol."
         )
 
     validated = core.StructureOp.model_validate(op_dict)
@@ -687,6 +1105,17 @@ def format_cli_edit_spec(op: Any) -> str:
         return f"delete: {d.get('query', '')}"
     if kind == "substitute":
         return f"substitute: {d.get('query', '')} -> {d.get('element', '')}"
+    if kind == "replace_group":
+        parts = [f"replace-group: {d.get('query', '')} -> {d.get('group', '')}"]
+        dih = float(d.get("dihedral_deg") or 0.0)
+        if abs(dih) > 1e-12:
+            parts.append(f"dihedral={dih:.12g}")
+        src = str(d.get("group_source") or "auto")
+        if src != "auto":
+            parts.append(f"source={src}")
+        if not bool(d.get("wrap", True)):
+            parts.append("nowrap")
+        return "; ".join(parts)
     if kind in ("add_atom", "add_molecule"):
         pos = d.get("position") or (0.0, 0.0, 0.0)
         pos_str = f"{float(pos[0]):.12g},{float(pos[1]):.12g},{float(pos[2]):.12g}"
@@ -712,3 +1141,452 @@ def format_cli_edit_spec(op: Any) -> str:
             parts.append("nowrap")
         return "; ".join(parts)
     raise ValueError(f"Unsupported structure op for CLI formatting: {kind!r}")
+
+
+# ---------------------------------------------------------------------------
+# Topology summarizer & LLM-assisted edit compiler
+# ---------------------------------------------------------------------------
+
+def _is_carboxylate_carbon(idx: int, ring_set: set[int], ctx: Any) -> bool:
+    if ctx.symbols[idx] != "C":
+        return False
+    exo_o = [n for n in ctx.adj[idx] if n not in ring_set and ctx.symbols[n] == "O"]
+    return len(exo_o) >= 2
+
+
+def _describe_substituent(sub_idx: int, ring_vertex: int, ring_set: set[int], ctx: Any) -> tuple[str, bool, bool]:
+    """Return (label, is_h, is_carboxylate) for an exocyclic neighbor of a ring vertex."""
+    sym = ctx.symbols[sub_idx]
+    if sym == "H":
+        return (f"H#{sub_idx + 1}", True, False)
+    is_cooh_c = _is_carboxylate_carbon(sub_idx, ring_set, ctx)
+    sub_nbrs = sorted(n for n in ctx.adj[sub_idx] if n != ring_vertex and n not in ring_set)
+    if sub_nbrs:
+        tags = ",".join(f"-{ctx.symbols[n]}" for n in sub_nbrs[:3])
+        if len(sub_nbrs) > 3:
+            tags += ",..."
+        extra = " (carboxylate)" if is_cooh_c else ""
+        return (f"{sym}#{sub_idx + 1}({tags}){extra}", False, is_cooh_c)
+    return (f"{sym}#{sub_idx + 1}", False, is_cooh_c)
+
+
+def _compact_index_ranges(indices_1based: list[int]) -> str:
+    if not indices_1based:
+        return ""
+    s = sorted(set(indices_1based))
+    ranges: list[str] = []
+    start = prev = s[0]
+    for v in s[1:]:
+        if v == prev + 1:
+            prev = v
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = v
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(ranges)
+
+
+def _discover_chordless_rings(
+    ctx: Any,
+    max_discovered_rings: int = 512,
+) -> list[tuple[int, ...]]:
+    """Find canonical chordless 5- and 6-membered cycles on non-metal atoms."""
+    n_home = int(ctx.n_home)
+    eligible = {i for i in range(n_home) if ctx.symbols[i] in ctx.non_metals and len(ctx.adj[i]) >= 2}
+    adj_e: dict[int, list[int]] = {
+        i: sorted(j for j in ctx.adj[i] if j in eligible)
+        for i in eligible
+    }
+    seen_sets: set[frozenset[int]] = set()
+    rings: list[tuple[int, ...]] = []
+
+    def _has_chord(path: list[int]) -> bool:
+        k = len(path)
+        for a in range(k):
+            ua = path[a]
+            nbrs_a = ctx.adj[ua]
+            for b in range(a + 2, k):
+                if a == 0 and b == k - 1:
+                    continue
+                if path[b] in nbrs_a:
+                    return True
+        return False
+
+    guest_like = sorted(
+        i for i in eligible
+        if i not in ctx.groups.get("framework", set())
+    )
+    framework_like = sorted(
+        i for i in eligible
+        if i in ctx.groups.get("framework", set())
+    )
+    ordered_starts = guest_like + framework_like
+    start_rank = {v: r for r, v in enumerate(ordered_starts)}
+    max_steps_per_start = 4000
+
+    for start in ordered_starts:
+        if len(rings) >= max_discovered_rings:
+            break
+        r_start = start_rank[start]
+        # DFS constrained to vertices with higher rank for canonical deduplication
+        stack: list[tuple[int, list[int]]] = [(start, [start])]
+        steps = 0
+        while stack and len(rings) < max_discovered_rings and steps < max_steps_per_start:
+            steps += 1
+            cur, path = stack.pop()
+            depth = len(path)
+            for nxt in adj_e[cur]:
+                if nxt == start and depth in (5, 6):
+                    # Canonical direction: rank[path[1]] < rank[path[-1]]
+                    if start_rank[path[1]] < start_rank[path[-1]]:
+                        key = frozenset(path)
+                        if key not in seen_sets and not _has_chord(path):
+                            seen_sets.add(key)
+                            rings.append(tuple(path))
+                            if len(rings) >= max_discovered_rings:
+                                break
+                elif start_rank[nxt] > r_start and nxt not in path and depth < 6:
+                    stack.append((nxt, path + [nxt]))
+    return rings
+
+
+def build_structure_topology_summary(
+    atoms: Any,
+    ctx: Any = None,
+    bond_scale: float = 1.20,
+    max_rings: int = 24,
+    max_chars: int = 6000,
+    max_discovered_rings: int = 512,
+) -> str:
+    """Build a compact chemistry/ring topology summary with 1-based atom indices for LLMs."""
+    import numpy as np
+
+    ctx = ctx if ctx is not None else build_home_selection_context(atoms, bond_scale=bond_scale)
+    n_home = len(atoms)
+    syms = atoms.get_chemical_symbols()
+    counts = _element_counts(syms)
+    formula = atoms.get_chemical_formula(mode="hill")
+    cell = np.array(atoms.get_cell(), dtype=float)
+    pbc = [bool(v) for v in atoms.pbc]
+    has_cell = any(pbc) and abs(float(np.linalg.det(cell))) > 1e-6
+
+    lines: list[str] = [
+        f"Formula: {formula} | Home atoms: {n_home} (1-based indices 1..{n_home}) | PBC: {pbc}"
+        + (f" | Cell lengths: {np.linalg.norm(cell, axis=1).round(3).tolist()} A" if has_cell else " | Non-periodic"),
+        "Elements: " + ", ".join(f"{el}={counts[el]}" for el in sorted(counts)),
+    ]
+
+    # Connected components (molecules)
+    if ctx.mol_members:
+        comp_lines: list[str] = []
+        fw_set = ctx.groups.get("framework", set())
+        guest_set = ctx.groups.get("guests", set())
+        water_set = ctx.groups.get("water", set())
+        for mid in sorted(ctx.mol_members):
+            members = sorted(ctx.mol_members[mid])
+            mform = ctx.mol_formulas.get(mid, "?")
+            idx_range = _compact_index_ranges([m + 1 for m in members])
+            tags: list[str] = []
+            mset = set(members)
+            if mset & water_set:
+                tags.append("water")
+            elif mset & fw_set:
+                tags.append("framework")
+            elif mset & guest_set:
+                tags.append("guest")
+            tag_str = f" [{','.join(tags)}]" if tags else ""
+            comp_lines.append(f"  mol {mid}: {mform} ({len(members)} atoms, indices {idx_range}){tag_str}")
+        lines.append(f"Components ({len(comp_lines)}):")
+        lines.extend(comp_lines[:20])
+        if len(comp_lines) > 20:
+            lines.append(f"  ... ({len(comp_lines) - 20} more components)")
+
+    # Chordless 5- and 6-membered rings
+    rings = _discover_chordless_rings(ctx, max_discovered_rings=max_discovered_rings)
+    if rings:
+        distinct_entries: list[str] = []
+        repeated_buckets: dict[tuple[Any, ...], list[tuple[tuple[int, ...], list[int]]]] = {}
+
+        for ring in rings:
+            rset = set(ring)
+            ring_syms = tuple(ctx.symbols[v] for v in ring)
+            vert_descs: list[str] = []
+            vertex_subs: list[list[tuple[str, bool, bool]]] = []
+            h_indices_1: list[int] = []
+            non_h_count = 0
+            cooh_count = 0
+            cooh_pos: list[int] = []
+            for pos_i, v in enumerate(ring):
+                exo = sorted(n for n in ctx.adj[v] if n not in rset)
+                s_items = [_describe_substituent(e, v, rset, ctx) for e in exo]
+                vertex_subs.append(s_items)
+                for lbl, is_h, is_cooh in s_items:
+                    if is_h:
+                        h_indices_1.append(int(lbl.split("#", 1)[1]))
+                    else:
+                        non_h_count += 1
+                        if is_cooh:
+                            cooh_count += 1
+                            cooh_pos.append(pos_i)
+                sub_txt = "/".join(lbl for lbl, _, _ in s_items) if s_items else "none"
+                vert_descs.append(f"{ctx.symbols[v]}#{v + 1}[{sub_txt}]")
+
+            is_para_dicooh = (
+                cooh_count == 2
+                and len(cooh_pos) == 2
+                and (cooh_pos[1] - cooh_pos[0]) % 6 == 3
+            )
+            is_symmetric_bdc = (
+                len(ring) == 6
+                and all(s == "C" for s in ring_syms)
+                and non_h_count == cooh_count
+                and (cooh_count == 0 or is_para_dicooh)
+            )
+            if is_symmetric_bdc:
+                sig = (len(ring), ring_syms, non_h_count, cooh_count)
+                repeated_buckets.setdefault(sig, []).append((ring, h_indices_1))
+                continue
+
+            entry = [f"  {len(ring)}-ring: " + " - ".join(vert_descs)]
+            if len(ring) == 6:
+                anchors: list[tuple[int, str, bool]] = []
+                for pos_i, s_items in enumerate(vertex_subs):
+                    for lbl, is_h, is_cooh in s_items:
+                        if not is_h and not is_cooh:
+                            anchors.append((pos_i, lbl, False))
+                if not anchors:
+                    for pos_i, s_items in enumerate(vertex_subs):
+                        for lbl, is_h, is_cooh in s_items:
+                            if is_cooh:
+                                anchors.append((pos_i, lbl, True))
+                for pos_i, anc_lbl, _ in anchors:
+                    def _pos_items(k_idx: int) -> str:
+                        items = vertex_subs[k_idx]
+                        return "/".join(lbl for lbl, _, _ in items) if items else "none"
+
+                    o1 = (pos_i + 1) % 6
+                    o2 = (pos_i + 5) % 6
+                    m1 = (pos_i + 2) % 6
+                    m2 = (pos_i + 4) % 6
+                    p = (pos_i + 3) % 6
+                    entry.append(
+                        f"    rel to {anc_lbl} (ipso {ctx.symbols[ring[pos_i]]}#{ring[pos_i] + 1}): "
+                        f"ortho={_pos_items(o1)}, {_pos_items(o2)}; "
+                        f"meta={_pos_items(m1)}, {_pos_items(m2)}; "
+                        f"para={_pos_items(p)}"
+                    )
+            distinct_entries.append("\n".join(entry))
+
+        shown = 0
+        lines.append(f"Rings discovered: {len(rings)} (substituted/distinct shown first):")
+        for de in distinct_entries:
+            if shown >= max_rings:
+                break
+            lines.append(de)
+            shown += 1
+
+        for sig, items in sorted(repeated_buckets.items(), key=lambda kv: -len(kv[1])):
+            if shown >= max_rings:
+                break
+            rlen, rsyms, n_sub, n_cooh = sig
+            all_hs = sorted(h for _, hs in items for h in hs)
+            kind_lbl = "unsubstituted" if n_sub == 0 else f"symmetric {n_cooh}-carboxylate (no para-H)"
+            rep_ring = "-".join(f"{ctx.symbols[v]}#{v + 1}" for v in items[0][0])
+            lines.append(
+                f"  {len(items)}x repeated {rlen}-ring ({''.join(rsyms)}, {kind_lbl}); "
+                f"example: {rep_ring}; H indices: {_compact_index_ranges(all_hs)}"
+            )
+            shown += 1
+
+    if n_home <= 60:
+        lines.append("Atom adjacency (1-based):")
+        for i in range(n_home):
+            nbrs = [f"{j + 1}{ctx.symbols[j]}" for j in sorted(ctx.adj[i]) if j < n_home]
+            lines.append(f"  #{i + 1} {ctx.symbols[i]} bonded=[{', '.join(nbrs)}]")
+
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[: max_chars - 16].rstrip() + "\n... (truncated)"
+    return text
+
+
+def _build_edit_agent_prompt(instruction: str, mode: str, topo_summary: str) -> str:
+    groups_str = ", ".join(_CURATED_GROUPS)
+    if mode == "select":
+        return (
+            "Convert the user's atom-selection request into strict JSON matching: "
+            '{"query": "<DSL query>", "explanation": "<1 short sentence>"}.\n'
+            "Use exact 1-based atom indices from the topology summary below when positional/chemical terms "
+            "(ortho, meta, para, ipso, guest ring, linker, substituent) are requested.\n"
+            "DSL syntax (1-based inclusive): index 466 | index 466,468 | index 1-10 | element H | "
+            "water | metals | linkers | guests | framework | bonded to N | within 3.0 of element N | and/or/not.\n"
+            f"Topology summary:\n{topo_summary}\n"
+            f"Request: {instruction}\n"
+            "Do not call tools or edit files. Return ONLY valid JSON."
+        )
+    return (
+        "Convert the user's chemical structure-editing request into strict JSON matching: "
+        '{"ops": [...], "clear_ops": false, "explanation": "<1 short sentence>"}.\n'
+        "Allowed op objects:\n"
+        '- {"op": "delete", "query": "<DSL>"}\n'
+        '- {"op": "substitute", "query": "<DSL>", "element": "<El>"}  (single-atom replacement)\n'
+        '- {"op": "replace_group", "query": "<DSL>", "group": "<GROUP>", "dihedral_deg": 0.0}  '
+        f"(terminal CN=1 atom ONLY; built-in groups: {groups_str})\n"
+        '- {"op": "add_atom", "element": "<El>", "position": [x,y,z], "coord_mode": "cartesian|fractional|relative", "query": "<optional anchor>"}\n'
+        '- {"op": "add_molecule", "molecule": "<ASE name>", "position": [x,y,z], "coord_mode": "cartesian|fractional|relative", "rotation_deg": [0,0,0]}\n'
+        "Use exact 1-based atom indices from the topology summary below for ortho/meta/para/ring positions. "
+        "Note: if replacing a single atom with Nitrogen, use substitute with element \"N\". "
+        "If replacing a terminal H with a multi-atom group like NH2, use replace_group with group \"NH2\".\n"
+        f"Topology summary:\n{topo_summary}\n"
+        f"Request: {instruction}\n"
+        "Do not call tools or edit files. Return ONLY valid JSON."
+    )
+
+
+def parse_edit_agent_instruction(
+    instruction: str,
+    atoms: Any,
+    mode: str = "edit",
+    bond_scale: float = 1.20,
+    backend: str | None = None,
+    allow_llm: bool = True,
+    runtime_creds: dict[str, str] | None = None,
+    base_atoms: Any = None,
+) -> dict[str, Any]:
+    """Resolve an edit-panel NL request to a validated selection or dry-run-verified StructureOp list."""
+    from render_atoms import core, recipe, selections
+
+    text = str(instruction or "").strip()
+    if not text:
+        raise ValueError("Please enter an editing or selection instruction.")
+    mode_norm = str(mode or "edit").strip().lower()
+    if mode_norm not in ("select", "edit"):
+        raise ValueError(f"Invalid mode {mode!r}; expected 'select' or 'edit'.")
+
+    chosen = selections._normalize_backend_name(backend, runtime_creds=runtime_creds)
+    ctx = build_home_selection_context(atoms, bond_scale=bond_scale)
+
+    def _finalize_select(raw_query: str, explanation: str, source: str) -> dict[str, Any]:
+        q_valid = selections.validate_query(str(raw_query or "").strip())
+        matched = sorted(int(i) for i in selections.evaluate_selection(q_valid, ctx))
+        if not matched:
+            raise ValueError(f"Selection query matched 0 atoms: {q_valid!r}.")
+        return {
+            "mode": "select",
+            "query": q_valid,
+            "indices": matched,
+            "count": len(matched),
+            "explanation": str(explanation or "").strip(),
+            "source": source,
+        }
+
+    def _finalize_edit(
+        ops_raw: list[Any],
+        clear_ops: bool,
+        explanation: str,
+        source: str,
+    ) -> dict[str, Any]:
+        if not isinstance(ops_raw, list):
+            raise ValueError("Agent response 'ops' must be a list of operation objects.")
+        if not clear_ops and not ops_raw:
+            raise ValueError("Agent returned no structure edit operations.")
+        validated_objs = [core.StructureOp.model_validate(o) for o in ops_raw]
+        enabled_objs = [op for op in validated_objs if op.enabled]
+        if enabled_objs:
+            dry_atoms = base_atoms if (clear_ops and base_atoms is not None) else atoms
+            apply_structure_ops(dry_atoms, enabled_objs, bond_scale=bond_scale)
+        return {
+            "mode": "edit",
+            "ops": [op.model_dump(mode="json") for op in validated_objs],
+            "clear_ops": bool(clear_ops),
+            "explanation": str(explanation or "").strip(),
+            "source": source,
+        }
+
+    if chosen in ("auto", "local"):
+        local_err: Exception | None = None
+        try:
+            if mode_norm == "select":
+                # Strict DSL only (never _extract_nl_query so semantic phrases fall through to LLM)
+                return _finalize_select(text, "Direct DSL query.", "local")
+            patch = recipe._compile_local_recipe(text, core.RenderConfig())
+            allowed_edit_keys = {"structure_ops_append", "structure_ops_clear"}
+            extra_keys = set(patch.keys()) - allowed_edit_keys
+            if extra_keys:
+                raise ValueError(
+                    f"Instruction contains non-edit clause(s): {', '.join(sorted(extra_keys))}."
+                )
+            clear_ops = bool(patch.get("structure_ops_clear", False))
+            ops_raw = list(patch.get("structure_ops_append") or [])
+            return _finalize_edit(ops_raw, clear_ops, "Parsed locally.", "local")
+        except Exception as exc:
+            local_err = exc
+            if chosen == "local" or not allow_llm:
+                raise ValueError(str(local_err)) from exc
+
+    if not allow_llm:
+        raise ValueError(f"External agent backend {chosen!r} disabled (allow_llm=False).")
+
+    topo_summary = build_structure_topology_summary(atoms, ctx=ctx, bond_scale=bond_scale)
+    prompt = _build_edit_agent_prompt(text, mode_norm, topo_summary)
+    schema = _EDIT_SELECT_JSON_SCHEMA if mode_norm == "select" else _EDIT_OPS_JSON_SCHEMA
+    expected_key = "query" if mode_norm == "select" else "ops"
+
+    if chosen == "auto":
+        available_map = {b["id"]: b["available"] for b in selections.detect_agent_backends()}
+        fallback_order = [
+            "custom-cmd", "custom-url", "agy", "gemini-cli", "claude-cli",
+            "codex-cli", "gemini-api", "anthropic-api", "openai-api", "ollama",
+        ]
+        candidates = [cid for cid in fallback_order if available_map.get(cid)]
+        if not candidates:
+            hint = ""
+            if ((runtime_creds or {}).get("api_key") or "").strip():
+                hint = (
+                    " Select a provider backend (e.g. anthropic-api, openai-api, gemini-api) "
+                    "to use your in-memory API key."
+                )
+            raise ValueError(
+                "No CLI agent or LLM API backend is configured. Install agy/gemini/claude/codex "
+                "or set RENDER_ATOMS_AGENT_CMD, RENDER_ATOMS_LLM_URL, GEMINI_API_KEY, GOOGLE_API_KEY, "
+                f"ANTHROPIC_API_KEY, OPENAI_API_KEY, or OLLAMA_HOST.{hint}"
+            )
+        call_creds: dict[str, str] | None = None
+    else:
+        candidates = [chosen]
+        call_creds = runtime_creds
+
+    errors: list[str] = []
+    for cand in candidates:
+        try:
+            if cand in ("agy", "gemini-cli", "claude-cli", "codex-cli", "custom-cmd"):
+                raw_obj = selections._call_cli_agent(
+                    cand,
+                    prompt,
+                    json_schema=schema,
+                    expected_key=expected_key,
+                    runtime_creds=call_creds,
+                )
+            elif cand in ("custom-url", "gemini-api", "anthropic-api", "openai-api", "ollama"):
+                raw_obj = selections._call_api_backend(
+                    cand,
+                    prompt,
+                    expected_key=expected_key,
+                    runtime_creds=call_creds,
+                )
+            else:
+                raise ValueError(f"Unknown agent backend {cand!r}.")
+
+            expl = str(raw_obj.get("explanation") or "").strip()
+            if mode_norm == "select":
+                return _finalize_select(str(raw_obj.get("query") or ""), expl, cand)
+            return _finalize_edit(
+                raw_obj.get("ops") or [],
+                bool(raw_obj.get("clear_ops", False)),
+                expl,
+                cand,
+            )
+        except Exception as exc:
+            errors.append(f"{cand}: {exc}")
+
+    raise ValueError(f"Edit agent backend failed ({'; '.join(errors)}).")

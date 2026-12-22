@@ -1443,6 +1443,7 @@ def detect_agent_backends() -> list[dict[str, Any]]:
     custom_cmd = os.environ.get("RENDER_ATOMS_AGENT_CMD", "").strip()
     custom_url = os.environ.get("RENDER_ATOMS_LLM_URL", "").strip()
     gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     ollama_host = os.environ.get("OLLAMA_HOST", "").strip()
 
@@ -1456,6 +1457,7 @@ def detect_agent_backends() -> list[dict[str, Any]]:
         {"id": "custom-cmd", "label": "Custom agent command", "available": bool(custom_cmd), "kind": "cli", "detail": "RENDER_ATOMS_AGENT_CMD" if custom_cmd else "unset"},
         {"id": "custom-url", "label": "Custom LLM URL", "available": bool(custom_url), "kind": "api", "detail": "RENDER_ATOMS_LLM_URL" if custom_url else "unset"},
         {"id": "gemini-api", "label": "Gemini API", "available": bool(gemini_key), "kind": "api", "detail": "GEMINI_API_KEY" if gemini_key else "unset"},
+        {"id": "anthropic-api", "label": "Anthropic Claude API", "available": bool(anthropic_key), "kind": "api", "detail": "ANTHROPIC_API_KEY" if anthropic_key else "unset"},
         {"id": "openai-api", "label": "OpenAI API", "available": bool(openai_key), "kind": "api", "detail": "OPENAI_API_KEY" if openai_key else "unset"},
         {"id": "ollama", "label": "Ollama", "available": bool(ollama_host), "kind": "api", "detail": ollama_host or "unset"},
     ]
@@ -1502,14 +1504,35 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return json.loads(s[start : end + 1])
 
 
-def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: float = 20.0) -> dict[str, Any]:
+def _redact_text(text: str, secrets: tuple[str, ...] | list[str]) -> str:
+    out = re.sub(r"\?key=[^\s&>\"']*", "", str(text), flags=re.IGNORECASE)
+    for sec in secrets:
+        s = str(sec or "").strip()
+        if s:
+            out = out.replace(s, "[REDACTED]")
+    return out
+
+
+def _http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float = 20.0,
+    redact_secrets: tuple[str, ...] = (),
+) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8")
     req = urllib_request.Request(url, data=data, headers={"Content-Type": "application/json", **headers}, method="POST")
     try:
         with urllib_request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib_error.HTTPError as exc:
+        safe_url = _redact_text(url.split("?", 1)[0], redact_secrets)
+        detail = _redact_text(str(exc), redact_secrets)
+        raise ValueError(f"LLM request to {safe_url} failed: {detail}") from None
     except urllib_error.URLError as exc:
-        raise ValueError(f"LLM request to {url} failed: {exc}") from exc
+        safe_url = _redact_text(url.split("?", 1)[0], redact_secrets)
+        detail = _redact_text(str(exc), redact_secrets)
+        raise ValueError(f"LLM request to {safe_url} failed: {detail}") from None
 
 
 def _parse_cli_json_envelope(stdout: str, expected_key: str = "rules") -> dict[str, Any]:
@@ -1548,8 +1571,9 @@ def _call_cli_agent(
     prompt: str,
     json_schema: dict[str, Any] | None = None,
     expected_key: str = "rules",
+    runtime_creds: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    model = os.environ.get("RENDER_ATOMS_LLM_MODEL", "").strip()
+    model = ((runtime_creds or {}).get("model") or os.environ.get("RENDER_ATOMS_LLM_MODEL") or "").strip()
     stdin_input: str | None = None
 
     if backend == "agy":
@@ -1630,19 +1654,26 @@ def _call_cli_agent(
     return _parse_cli_json_envelope(proc.stdout, expected_key=expected_key)
 
 
-def _call_api_backend(backend: str, prompt: str, expected_key: str = "rules") -> dict[str, Any]:
+def _call_api_backend(
+    backend: str,
+    prompt: str,
+    expected_key: str = "rules",
+    runtime_creds: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    creds = runtime_creds or {}
     raw_text = ""
     if backend == "custom-url":
-        custom_url = os.environ.get("RENDER_ATOMS_LLM_URL", "").strip()
+        custom_url = (creds.get("base_url") or os.environ.get("RENDER_ATOMS_LLM_URL") or "").strip()
         if not custom_url:
             raise ValueError("RENDER_ATOMS_LLM_URL is not set.")
-        model = os.environ.get("RENDER_ATOMS_LLM_MODEL", "default").strip()
-        api_key = os.environ.get("RENDER_ATOMS_LLM_KEY", "").strip()
+        model = (creds.get("model") or os.environ.get("RENDER_ATOMS_LLM_MODEL") or "default").strip()
+        api_key = (creds.get("api_key") or os.environ.get("RENDER_ATOMS_LLM_KEY") or "").strip()
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         body = _http_post_json(
             custom_url,
             {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0},
             headers,
+            redact_secrets=(api_key,) if api_key else (),
         )
         if expected_key in body:
             return body
@@ -1653,11 +1684,17 @@ def _call_api_backend(backend: str, prompt: str, expected_key: str = "rules") ->
         else:
             raw_text = json.dumps(body)
     elif backend == "gemini-api":
-        gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        gemini_key = (
+            creds.get("api_key")
+            or os.environ.get("GEMINI_API_KEY")
+            or os.environ.get("GOOGLE_API_KEY")
+            or ""
+        ).strip()
         if not gemini_key:
             raise ValueError("GEMINI_API_KEY / GOOGLE_API_KEY is not set.")
-        model = os.environ.get("RENDER_ATOMS_LLM_MODEL", "gemini-2.0-flash").strip()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+        model = (creds.get("model") or os.environ.get("RENDER_ATOMS_LLM_MODEL") or "gemini-2.0-flash").strip()
+        base_url = (creds.get("base_url") or "https://generativelanguage.googleapis.com").strip().rstrip("/")
+        url = f"{base_url}/v1beta/models/{model}:generateContent?key={gemini_key}"
         body = _http_post_json(
             url,
             {
@@ -1665,14 +1702,62 @@ def _call_api_backend(backend: str, prompt: str, expected_key: str = "rules") ->
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
             },
             {},
+            redact_secrets=(gemini_key,),
         )
         raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
+    elif backend == "anthropic-api":
+        anthropic_key = (creds.get("api_key") or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+        if not anthropic_key:
+            raise ValueError("ANTHROPIC_API_KEY is not set.")
+        model = (
+            creds.get("model")
+            or os.environ.get("RENDER_ATOMS_LLM_MODEL")
+            or "claude-sonnet-4-20250514"
+        ).strip()
+        base_url = (
+            creds.get("base_url")
+            or os.environ.get("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com"
+        ).strip().rstrip("/")
+        url = f"{base_url}/v1/messages"
+        body = _http_post_json(
+            url,
+            {
+                "model": model,
+                "max_tokens": 1024,
+                "temperature": 0,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            {
+                "x-api-key": anthropic_key,
+                "anthropic-version": "2023-06-01",
+            },
+            redact_secrets=(anthropic_key,),
+        )
+        if isinstance(body, dict) and body.get("error"):
+            err_msg = _redact_text(str(body["error"]), (anthropic_key,))
+            raise ValueError(f"Anthropic API error: {err_msg}")
+        blocks = body.get("content") if isinstance(body, dict) else None
+        if not isinstance(blocks, list) or not blocks:
+            raise ValueError("Anthropic API returned an empty content payload.")
+        raw_text = "".join(
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text"
+        ).strip()
+        if not raw_text:
+            raise ValueError("Anthropic API response contained no text blocks.")
     elif backend == "openai-api":
-        openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        openai_key = (creds.get("api_key") or os.environ.get("OPENAI_API_KEY") or "").strip()
         if not openai_key:
             raise ValueError("OPENAI_API_KEY is not set.")
-        model = os.environ.get("RENDER_ATOMS_LLM_MODEL", "gpt-4o-mini").strip()
-        url = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/") + "/chat/completions"
+        model = (creds.get("model") or os.environ.get("RENDER_ATOMS_LLM_MODEL") or "gpt-4o-mini").strip()
+        base_url = (
+            creds.get("base_url")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).strip().rstrip("/")
+        url = f"{base_url}/chat/completions"
         body = _http_post_json(
             url,
             {
@@ -1682,13 +1767,14 @@ def _call_api_backend(backend: str, prompt: str, expected_key: str = "rules") ->
                 "temperature": 0,
             },
             {"Authorization": f"Bearer {openai_key}"},
+            redact_secrets=(openai_key,),
         )
         raw_text = body["choices"][0]["message"]["content"]
     elif backend == "ollama":
-        ollama_host = os.environ.get("OLLAMA_HOST", "").strip()
+        ollama_host = (creds.get("base_url") or os.environ.get("OLLAMA_HOST") or "").strip()
         if not ollama_host:
             raise ValueError("OLLAMA_HOST is not set.")
-        model = os.environ.get("RENDER_ATOMS_LLM_MODEL", "llama3.2").strip()
+        model = (creds.get("model") or os.environ.get("RENDER_ATOMS_LLM_MODEL") or "llama3.2").strip()
         host = ollama_host if ollama_host.startswith("http") else f"http://{ollama_host}"
         url = host.rstrip("/") + "/api/generate"
         body = _http_post_json(
@@ -1737,31 +1823,68 @@ def _validate_agent_rules(parsed: dict[str, Any]) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _invoke_external_backend(backend: str, prompt: str) -> list[dict[str, Any]]:
+def _invoke_external_backend(
+    backend: str,
+    prompt: str,
+    runtime_creds: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     if backend in ("agy", "gemini-cli", "claude-cli", "codex-cli", "custom-cmd"):
-        parsed = _call_cli_agent(backend, prompt)
-    elif backend in ("custom-url", "gemini-api", "openai-api", "ollama"):
-        parsed = _call_api_backend(backend, prompt)
+        parsed = _call_cli_agent(backend, prompt, runtime_creds=runtime_creds)
+    elif backend in ("custom-url", "gemini-api", "anthropic-api", "openai-api", "ollama"):
+        parsed = _call_api_backend(backend, prompt, runtime_creds=runtime_creds)
     else:
         raise ValueError(
             f"Unknown agent backend {backend!r}. Choose from: auto, local, "
             "agy, gemini-cli, claude-cli, codex-cli, custom-cmd, custom-url, "
-            "gemini-api, openai-api, ollama."
+            "gemini-api, anthropic-api, openai-api, ollama."
         )
     return _validate_agent_rules(parsed)
 
 
-def _normalize_backend_name(backend: str | None) -> str:
+def _normalize_backend_name(
+    backend: str | None,
+    runtime_creds: dict[str, str] | None = None,
+) -> str:
     chosen = (backend or os.environ.get("RENDER_ATOMS_AGENT_BACKEND") or "auto").strip().lower()
     if not chosen:
         return "auto"
+    if chosen == "anthropic":
+        return "anthropic-api"
+    if chosen == "openai":
+        return "openai-api"
+    creds_prov = str((runtime_creds or {}).get("provider") or "").strip().lower()
     if chosen == "gemini":
         has_cli = bool(_find_cli_binary("RENDER_ATOMS_GEMINI_CLI_BIN", "gemini"))
-        has_key = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
+        rt_key = (
+            (runtime_creds or {}).get("api_key")
+            if creds_prov in ("gemini-api", "gemini")
+            else ""
+        )
+        has_key = bool(
+            (
+                rt_key
+                or os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+                or ""
+            ).strip()
+        )
         if has_cli and not has_key:
             return "gemini-cli"
         return "gemini-api"
     if chosen == "claude":
+        has_cli = bool(_find_cli_binary("RENDER_ATOMS_CLAUDE_CLI_BIN", "claude"))
+        rt_key = (
+            (runtime_creds or {}).get("api_key")
+            if creds_prov in ("anthropic-api", "anthropic", "claude")
+            else ""
+        )
+        has_key = bool(
+            (rt_key or os.environ.get("ANTHROPIC_API_KEY") or "").strip()
+        )
+        if has_cli and not has_key:
+            return "claude-cli"
+        if has_key:
+            return "anthropic-api"
         return "claude-cli"
     if chosen == "codex":
         return "codex-cli"
@@ -1773,20 +1896,24 @@ def parse_agent_instruction(
     ctx: SelectionContext | None = None,
     allow_llm: bool = True,
     backend: str | None = None,
+    runtime_creds: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Parse a natural-language selection/styling instruction into validated rules."""
     text = str(instruction).strip()
     if not text:
         raise ValueError("Please enter a selection instruction.")
 
-    chosen = _normalize_backend_name(backend)
+    chosen = _normalize_backend_name(backend, runtime_creds=runtime_creds)
 
     if chosen == "local":
         return {"rules": _parse_local_nl(text), "source": "local"}
 
     if chosen != "auto":
         prompt = _build_llm_prompt(text, ctx)
-        return {"rules": _invoke_external_backend(chosen, prompt), "source": chosen}
+        return {
+            "rules": _invoke_external_backend(chosen, prompt, runtime_creds=runtime_creds),
+            "source": chosen,
+        }
 
     local_err: Exception | None = None
     try:
@@ -1798,25 +1925,28 @@ def parse_agent_instruction(
     if not allow_llm:
         raise ValueError(str(local_err))
 
-    # Try available CLI / API backends in priority order
+    # Try available CLI / API backends in priority order (env-only; never forward runtime_creds in auto)
     available_map = {b["id"]: b["available"] for b in detect_agent_backends()}
     fallback_order = [
         "custom-cmd", "custom-url", "agy", "gemini-cli", "claude-cli",
-        "codex-cli", "gemini-api", "openai-api", "ollama",
+        "codex-cli", "gemini-api", "anthropic-api", "openai-api", "ollama",
     ]
     candidates = [cid for cid in fallback_order if available_map.get(cid)]
     if not candidates:
+        hint = ""
+        if ((runtime_creds or {}).get("api_key") or "").strip():
+            hint = " Select a provider backend (e.g. anthropic-api, openai-api, gemini-api) to use your in-memory API key."
         raise ValueError(
             f"{local_err} (No CLI agent or LLM API backend is configured. Install agy/gemini/claude/codex "
             "or set RENDER_ATOMS_AGENT_CMD, RENDER_ATOMS_LLM_URL, GEMINI_API_KEY, GOOGLE_API_KEY, "
-            "OPENAI_API_KEY, or OLLAMA_HOST.)"
+            f"ANTHROPIC_API_KEY, OPENAI_API_KEY, or OLLAMA_HOST.){hint}"
         )
 
     prompt = _build_llm_prompt(text, ctx)
     errors: list[str] = []
     for cand in candidates:
         try:
-            rules = _invoke_external_backend(cand, prompt)
+            rules = _invoke_external_backend(cand, prompt, runtime_creds=None)
             return {"rules": rules, "source": cand}
         except Exception as exc:
             errors.append(f"{cand}: {exc}")

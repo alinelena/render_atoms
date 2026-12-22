@@ -1873,6 +1873,9 @@ ApplicationWindow {
 
         Connections {
             target: ctrl
+            function onAgentBackendChanged() {
+                selectionsWin.dAgentBackend = ctrl.agentBackend
+            }
             function onAgentParseCompleted(res) {
                 if (!res || !res.ok) {
                     selectionsWin.parseInfo = (res && res.error) ? res.error : "Could not parse instruction."
@@ -2523,6 +2526,9 @@ ApplicationWindow {
 
         Connections {
             target: ctrl
+            function onAgentBackendChanged() {
+                recipeWin.dBackend = ctrl.agentBackend
+            }
             function onRecipeParseCompleted(res) {
                 if (!res || !res.ok || !res.step) {
                     recipeWin.parseInfo = (res && res.error) ? res.error : "Could not compile instruction."
@@ -3011,10 +3017,10 @@ ApplicationWindow {
         objectName: "editWin"
         transientParent: win
         title: "Structure Editor — render_atoms"
-        width: 620
-        height: 680
-        minimumWidth: 520
-        minimumHeight: 500
+        width: 640
+        height: 760
+        minimumWidth: 540
+        minimumHeight: 560
         visible: false
         color: win.t.surfaceBg
 
@@ -3038,11 +3044,66 @@ ApplicationWindow {
         property string saveInfo: ""
         property bool saveIsError: false
         property bool queryDirty: false
+        property string dBackend: ctrl.agentBackend
+        property string aiInfo: ""
+        property bool aiIsError: false
+        property bool showApiSettings: false
+
+        function syncApiInputsFromCtrl() {
+            if (editApiKeyInput.text !== ctrl.agentApiKey) editApiKeyInput.text = ctrl.agentApiKey
+            if (editModelInput.text !== ctrl.agentModel) editModelInput.text = ctrl.agentModel
+            if (editBaseUrlInput.text !== ctrl.agentBaseUrl) editBaseUrlInput.text = ctrl.agentBaseUrl
+        }
 
         Connections {
             target: ctrl
             function onPickedAtomsChanged() {
                 editWin.queryDirty = false
+            }
+            function onAgentCredsChanged() {
+                editWin.syncApiInputsFromCtrl()
+            }
+            function onAgentBackendChanged() {
+                editWin.dBackend = ctrl.agentBackend
+                editWin.syncApiInputsFromCtrl()
+            }
+            function onEditAgentCancelled() {
+                editWin.aiIsError = false
+                editWin.aiInfo = ""
+            }
+            function onEditAgentCompleted(res) {
+                if (!res || !res.ok) {
+                    editWin.aiIsError = true
+                    editWin.aiInfo = (res && res.error) ? String(res.error) : "Edit assistant failed."
+                    return
+                }
+                if (String(res.mode) === "select") {
+                    editQueryInput.text = String(res.query || "")
+                    editWin.queryDirty = false
+                    var sel = ctrl.selectAtomsByQuery(editQueryInput.text)
+                    if (!sel || !sel.ok) {
+                        editWin.aiIsError = true
+                        editWin.aiInfo = (sel && sel.error) ? String(sel.error) : "Selection failed."
+                    } else {
+                        editWin.aiIsError = false
+                        var explS = String(res.explanation || "")
+                        editWin.aiInfo = "[" + String(res.source || "local") + "] Selected "
+                            + Number(res.count || 0) + " atom(s)" + (explS ? (": " + explS) : "")
+                    }
+                    return
+                }
+                var newOps = editWin.cloneOps(res.ops || [])
+                var cand = Boolean(res.clear_ops) ? newOps : editWin.cloneOps(editWin.dOps).concat(newOps)
+                var ok = editWin.commitCandidateOps(cand, "")
+                if (!ok) {
+                    editWin.aiIsError = true
+                    editWin.aiInfo = editWin.panelError || "Failed to apply AI edit operations."
+                } else {
+                    editWin.aiIsError = false
+                    var explE = String(res.explanation || "")
+                    editWin.aiInfo = "[" + String(res.source || "local") + "] Applied "
+                        + newOps.length + " op(s)" + (explE ? (": " + explE) : "")
+                }
             }
         }
 
@@ -3061,6 +3122,9 @@ ApplicationWindow {
                 element: (o.element !== undefined && o.element !== null) ? String(o.element) : null,
                 molecule: (o.molecule !== undefined && o.molecule !== null) ? String(o.molecule) : null,
                 molecule_source: o.molecule_source !== undefined ? String(o.molecule_source) : "auto",
+                group: (o.group !== undefined && o.group !== null) ? String(o.group) : null,
+                group_source: o.group_source !== undefined ? String(o.group_source) : "auto",
+                dihedral_deg: o.dihedral_deg !== undefined ? Number(o.dihedral_deg) : 0.0,
                 position: pos,
                 coord_mode: o.coord_mode !== undefined ? String(o.coord_mode) : "cartesian",
                 rotation_deg: rot,
@@ -3106,6 +3170,11 @@ ApplicationWindow {
             saveInfo = ""
             saveIsError = false
             queryDirty = false
+            dBackend = ctrl.agentBackend
+            aiInfo = ""
+            aiIsError = false
+            showApiSettings = false
+            syncApiInputsFromCtrl()
             setOpsList(ctrl.structureOpsModel)
             visible = true
             raise()
@@ -3122,6 +3191,7 @@ ApplicationWindow {
         }
 
         function cancelAndClose() {
+            ctrl.cancelEditAgent()
             ctrl.restoreEditSession(origEditSession)
             panelError = ""
             visible = false
@@ -3183,6 +3253,54 @@ ApplicationWindow {
             var cand = cloneOps(dOps)
             cand.push(cloneOneOp(chk.op))
             return commitCandidateOps(cand, "Substituted " + q + " -> " + chk.op.element)
+        }
+
+        function doQuickReplaceGroup() {
+            var q = activeQuickQuery()
+            if (!q) {
+                panelError = "Pick atoms in the viewport or enter a selection query first."
+                return false
+            }
+            var grp = String(editGroupCombo.editText || "").trim()
+            if (!grp) {
+                panelError = "Enter a functional group name or fragment file path (e.g. NH2)."
+                return false
+            }
+            var rawDih = String(editGroupDihedral.text || "").trim()
+            var dih = rawDih === "" ? 0.0 : Number(rawDih)
+            if (isNaN(dih) || !isFinite(dih)) {
+                panelError = "Dihedral angle must be a finite number."
+                return false
+            }
+            var op = {
+                op: "replace_group",
+                query: q,
+                group: grp,
+                group_source: "auto",
+                dihedral_deg: dih,
+                wrap: true,
+                enabled: true
+            }
+            var chk = ctrl.validateStructureOp(op)
+            if (!chk || !chk.ok) {
+                panelError = (chk && chk.error) ? chk.error : "Invalid replace_group operation."
+                return false
+            }
+            var cand = cloneOps(dOps)
+            cand.push(cloneOneOp(chk.op))
+            return commitCandidateOps(cand, "Replaced " + q + " -> " + chk.op.group)
+        }
+
+        function runEditAgent(mode) {
+            var instr = String(editAiInput.text || "").trim()
+            if (!instr) {
+                aiIsError = true
+                aiInfo = "Enter a natural-language selection or edit instruction."
+                return
+            }
+            aiIsError = false
+            aiInfo = mode === "select" ? "Resolving selection..." : "Planning edit operation(s)..."
+            ctrl.requestEditAgent(instr, mode, dBackend)
         }
 
         function doAddFromForm() {
@@ -3306,6 +3424,20 @@ ApplicationWindow {
             anchors.margins: 12
             spacing: 8
 
+            ScrollView {
+                id: editUpperScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumHeight: Math.min(editUpperCol.implicitHeight, 140)
+                Layout.maximumHeight: Math.min(editUpperCol.implicitHeight, Math.round(editWin.height * 0.56))
+                contentWidth: availableWidth
+                clip: true
+
+                ColumnLayout {
+                    id: editUpperCol
+                    width: editUpperScroll.availableWidth
+                    spacing: 8
+
             // Multi-frame guard banner
             Rectangle {
                 id: editMultiFrameBanner
@@ -3391,7 +3523,153 @@ ApplicationWindow {
                 }
             }
 
-            // Selection & quick Delete / Substitute
+            // AI Assistant card
+            Rectangle {
+                id: editAiCard
+                Layout.fillWidth: true
+                enabled: !ctrl.isMultiFrame
+                color: win.t.subtleBg
+                border.color: win.t.border
+                border.width: win.t.borderWidth
+                radius: 6
+                implicitHeight: editAiCol.implicitHeight + 16
+
+                ColumnLayout {
+                    id: editAiCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 6
+
+                    TextField {
+                        id: editAiInput
+                        objectName: "editAiInput"
+                        Layout.fillWidth: true
+                        font.pixelSize: 11
+                        enabled: !ctrl.isParsingEditAgent
+                        placeholderText: "AI Edit/Select (e.g. select the hydrogen meta to N on the guest ring and replace it with NH2)"
+                        onAccepted: editWin.runEditAgent("edit")
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        ComboBox {
+                            id: editAgentBackendCombo
+                            objectName: "editAgentBackendCombo"
+                            Layout.preferredWidth: 128
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            enabled: !ctrl.isParsingEditAgent
+                            model: ctrl.agentBackends
+                            currentIndex: Math.max(0, ctrl.agentBackends.indexOf(editWin.dBackend))
+                            onActivated: function(idx) {
+                                editWin.dBackend = ctrl.agentBackends[idx]
+                                ctrl.agentBackend = editWin.dBackend
+                            }
+                        }
+
+                        Button {
+                            id: editApiSettingsBtn
+                            objectName: "editApiSettingsBtn"
+                            text: editWin.showApiSettings ? "Hide API" : "API..."
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            onClicked: editWin.showApiSettings = !editWin.showApiSettings
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Button {
+                            id: editAiSelectBtn
+                            objectName: "editAiSelectBtn"
+                            text: ctrl.isParsingEditAgent ? "Working..." : "AI Select"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            enabled: !ctrl.isParsingEditAgent
+                            onClicked: editWin.runEditAgent("select")
+                        }
+
+                        Button {
+                            id: editAiEditBtn
+                            objectName: "editAiEditBtn"
+                            text: ctrl.isParsingEditAgent ? "Working..." : "AI Edit"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            enabled: !ctrl.isParsingEditAgent
+                            onClicked: editWin.runEditAgent("edit")
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        visible: editWin.showApiSettings
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            TextField {
+                                id: editApiKeyInput
+                                objectName: "editApiKeyInput"
+                                Layout.fillWidth: true
+                                font.pixelSize: 11
+                                echoMode: TextInput.Password
+                                placeholderText: "API Key (session only)"
+                                onTextChanged: {
+                                    if (ctrl.agentApiKey !== text) ctrl.agentApiKey = text
+                                }
+                            }
+
+                            TextField {
+                                id: editModelInput
+                                objectName: "editModelInput"
+                                Layout.preferredWidth: 150
+                                font.pixelSize: 11
+                                placeholderText: "Model (optional)"
+                                onTextChanged: {
+                                    if (ctrl.agentModel !== text) ctrl.agentModel = text
+                                }
+                            }
+
+                            TextField {
+                                id: editBaseUrlInput
+                                objectName: "editBaseUrlInput"
+                                Layout.preferredWidth: 150
+                                font.pixelSize: 11
+                                placeholderText: "Base URL (optional)"
+                                onTextChanged: {
+                                    if (ctrl.agentBaseUrl !== text) ctrl.agentBaseUrl = text
+                                }
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: "Session memory only (never saved) — select a provider backend to use an in-memory key."
+                            font.pixelSize: 10
+                            color: win.t.textMuted
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+
+                    Label {
+                        id: editAiInfoLbl
+                        objectName: "editAiInfoLbl"
+                        Layout.fillWidth: true
+                        visible: editWin.aiInfo !== ""
+                        text: editWin.aiInfo
+                        font.pixelSize: 10
+                        color: editWin.aiIsError ? win.t.dangerSoftText : win.t.accentSoftText
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
+            // Selection & quick Delete / Substitute / Replace Group
             Rectangle {
                 Layout.fillWidth: true
                 enabled: !ctrl.isMultiFrame
@@ -3505,6 +3783,54 @@ ApplicationWindow {
                             font.pixelSize: 11
                             implicitHeight: 26
                             onClicked: editWin.doQuickSubstitute()
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: "Group:"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                        }
+
+                        ComboBox {
+                            id: editGroupCombo
+                            objectName: "editGroupCombo"
+                            Layout.preferredWidth: 132
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            editable: true
+                            model: ctrl.builtinFunctionalGroups
+                            Component.onCompleted: editText = currentText
+                            onActivated: editText = currentText
+                        }
+
+                        Label {
+                            text: "Dihedral (°):"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                        }
+
+                        TextField {
+                            id: editGroupDihedral
+                            objectName: "editGroupDihedral"
+                            Layout.preferredWidth: 58
+                            font.pixelSize: 11
+                            text: "0"
+                        }
+
+                        Button {
+                            id: editReplaceGroupBtn
+                            objectName: "editReplaceGroupBtn"
+                            text: "Replace Group"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            onClicked: editWin.doQuickReplaceGroup()
                         }
 
                         Item { Layout.fillWidth: true }
@@ -3745,6 +4071,9 @@ ApplicationWindow {
                 }
             }
 
+                }
+            }
+
             // Operations list header
             RowLayout {
                 Layout.fillWidth: true
@@ -3774,6 +4103,7 @@ ApplicationWindow {
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                Layout.minimumHeight: 130
                 color: win.t.windowBg
                 border.color: win.t.border
                 border.width: win.t.borderWidth
@@ -3790,6 +4120,7 @@ ApplicationWindow {
 
                 ScrollView {
                     id: editOpsScroll
+                    objectName: "editOpsScroll"
                     anchors.fill: parent
                     anchors.margins: 6
                     clip: true
@@ -3890,6 +4221,8 @@ ApplicationWindow {
             }
 
             PopupFooter {
+                id: editPopupFooter
+                objectName: "editPopupFooter"
                 errorText: editWin.panelError
                 onCancelClicked: editWin.cancelAndClose()
                 onApplyClicked: editWin.applyDraft()

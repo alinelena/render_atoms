@@ -381,19 +381,49 @@ def _parse_local_recipe_clause(
             return ({"structure_ops_append": [{"op": "delete", "query": q_str}]}, base_translate)
 
     m = re.fullmatch(
-        r"(?:substitute|replace|transform|transmute)\s+(.+?)\s+(?:with|to|into|->)\s+([A-Za-z]{1,2})",
+        r"(?:substitute|replace|transform|transmute)\s+(.+?)\s+(?:with|to|into|->)\s+([A-Za-z0-9_\-]+)",
         text_clean,
         re.IGNORECASE,
     )
     if m:
-        from render_atoms.structure_edit import validate_element_symbol
+        from render_atoms.structure_edit import (
+            _GROUP_ALIASES,
+            BUILTIN_FUNCTIONAL_GROUPS,
+            resolve_element_or_name,
+            resolve_functional_group,
+        )
 
         q_str = m.group(1).strip()
-        el_norm = validate_element_symbol(m.group(2).strip())
-        return (
-            {"structure_ops_append": [{"op": "substitute", "query": q_str, "element": el_norm}]},
-            base_translate,
-        )
+        raw_target = m.group(2).strip()
+        if raw_target.startswith("-"):
+            canon = resolve_functional_group(raw_target)
+            if canon is None:
+                raise ValueError(f"Unknown functional group: {raw_target!r}")
+            return (
+                {"structure_ops_append": [{"op": "replace_group", "query": q_str, "group": canon}]},
+                base_translate,
+            )
+        if raw_target == "Cn":
+            return (
+                {"structure_ops_append": [{"op": "substitute", "query": q_str, "element": "Cn"}]},
+                base_translate,
+            )
+        canon = resolve_functional_group(raw_target)
+        if canon is not None and (
+            len(BUILTIN_FUNCTIONAL_GROUPS[canon]) > 1
+            or raw_target.lower() in _GROUP_ALIASES
+        ):
+            return (
+                {"structure_ops_append": [{"op": "replace_group", "query": q_str, "group": canon}]},
+                base_translate,
+            )
+        el_norm = resolve_element_or_name(raw_target)
+        if el_norm is not None:
+            return (
+                {"structure_ops_append": [{"op": "substitute", "query": q_str, "element": el_norm}]},
+                base_translate,
+            )
+        raise ValueError(f"Unrecognized replacement element or functional group: {raw_target!r}")
 
     _fnum = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
     m = re.fullmatch(
@@ -480,7 +510,13 @@ def _compile_local_recipe(
     return validate_recipe_patch(merged)
 
 
-def _build_recipe_llm_prompt(instruction: str, current_cfg: Any, ctx: Any = None) -> str:
+def _build_recipe_llm_prompt(
+    instruction: str,
+    current_cfg: Any,
+    ctx: Any = None,
+    atoms: Any = None,
+    bond_scale: float = 1.20,
+) -> str:
     cfg_summary = {
         "representation": current_cfg.representation,
         "color_scheme": current_cfg.color_scheme,
@@ -497,9 +533,15 @@ def _build_recipe_llm_prompt(instruction: str, current_cfg: Any, ctx: Any = None
         "samples": current_cfg.samples,
     }
     ctx_line = ""
-    if ctx is not None:
+    if atoms is not None:
+        from render_atoms.structure_edit import build_structure_topology_summary
+
+        ctx_line = f"Structure topology:\n{build_structure_topology_summary(atoms, ctx=ctx, bond_scale=bond_scale)}\n"
+    elif ctx is not None:
         try:
-            ctx_line = f"Structure context: {ctx.summary_text()}\n"
+            els = ", ".join(ctx.unique_elements())
+            forms = ", ".join(f"{f} (x{c})" for f, c in sorted(ctx.unique_formulas().items())[:20])
+            ctx_line = f"Structure context: atoms={ctx.n_atoms} (home={ctx.n_home}); elements={els}; formulas={forms}.\n"
         except Exception:
             pass
     return (
@@ -510,7 +552,8 @@ def _build_recipe_llm_prompt(instruction: str, current_cfg: Any, ctx: Any = None
         "Use \"preset\" for scene presets (screen, screen-4k, publication, publication-4k, cover, minimal).\n"
         "Use \"selections_append\" (list of SelectionRule objects with \"query\") for per-group styling or MOF polyhedra.\n"
         "Use \"selections_clear\": true to clear existing selection rules before appending.\n"
-        "Use \"structure_ops_append\" (list of StructureOp objects with \"op\" in delete|substitute|add_atom|add_molecule) for home-cell structure edits.\n"
+        "Use \"structure_ops_append\" (list of StructureOp objects with \"op\" in delete|substitute|replace_group|add_atom|add_molecule) for home-cell structure edits.\n"
+        "For replace_group: {\"op\": \"replace_group\", \"query\": \"<DSL>\", \"group\": \"NH2|OH|CH3|NO2|COOH|CN|CHO|OCH3|CF3|SH|SO3H|F|Cl|Br|I\", \"dihedral_deg\": 0.0} (terminal CN=1 atom only).\n"
         "Use \"structure_ops_clear\": true to clear existing structure edit ops before appending.\n"
         "Use \"translate\": [tx, ty, tz] as absolute coordinates (right=+X, left=-X, up=+Y, down=-Y, in=+Z, out=-Z).\n"
         f"Current config: {json.dumps(cfg_summary)}\n"
@@ -525,13 +568,22 @@ def _invoke_recipe_external_backend(
     current_cfg: Any,
     ctx: Any = None,
     backend: Optional[str] = None,
+    atoms: Any = None,
+    runtime_creds: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], str, str]:
     from render_atoms import selections
 
-    norm_backend = selections._normalize_backend_name(backend or "auto")
-    prompt = _build_recipe_llm_prompt(instruction, current_cfg, ctx=ctx)
+    norm_backend = selections._normalize_backend_name(backend, runtime_creds=runtime_creds)
+    prompt = _build_recipe_llm_prompt(
+        instruction,
+        current_cfg,
+        ctx=ctx,
+        atoms=atoms,
+        bond_scale=float(getattr(current_cfg, "bond_scale", 1.20)),
+    )
 
     candidates: list[str]
+    call_creds: dict[str, str] | None
     if norm_backend == "auto":
         detected = [
             b["id"]
@@ -539,12 +591,20 @@ def _invoke_recipe_external_backend(
             if b.get("available") and b.get("id") not in ("auto", "local")
         ]
         if not detected:
-            raise ValueError("No external agent/LLM backend detected.")
+            hint = ""
+            if ((runtime_creds or {}).get("api_key") or "").strip():
+                hint = (
+                    " Select a provider backend (e.g. anthropic-api, openai-api, gemini-api) "
+                    "to use your in-memory API key."
+                )
+            raise ValueError(f"No external agent/LLM backend detected.{hint}")
         candidates = detected
+        call_creds = None
     elif norm_backend == "local":
         raise ValueError("External backend disabled (backend='local').")
     else:
         candidates = [norm_backend]
+        call_creds = runtime_creds
 
     last_err: Exception | None = None
     for cand in candidates:
@@ -555,12 +615,14 @@ def _invoke_recipe_external_backend(
                     prompt,
                     json_schema=_RECIPE_STEP_JSON_SCHEMA,
                     expected_key="patch",
+                    runtime_creds=call_creds,
                 )
             else:
                 raw_obj = selections._call_api_backend(
                     cand,
                     prompt,
                     expected_key="patch",
+                    runtime_creds=call_creds,
                 )
             patch = validate_recipe_patch(raw_obj["patch"])
             intent = str(raw_obj.get("intent") or instruction).strip()
@@ -576,6 +638,8 @@ def compile_recipe_instruction(
     ctx: Any = None,
     backend: Optional[str] = None,
     allow_llm: bool = True,
+    atoms: Any = None,
+    runtime_creds: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile a natural-language instruction into a validated recipe step.
 
@@ -583,11 +647,13 @@ def compile_recipe_instruction(
     If local parsing fails and ``allow_llm=True``, falls back on the whole
     instruction to the selected external CLI/API backend.
     """
+    from render_atoms import selections
+
     text = str(instruction).strip()
     if not text:
         raise ValueError("Recipe instruction is empty.")
 
-    chosen = (backend or "auto").strip().lower()
+    chosen = selections._normalize_backend_name(backend, runtime_creds=runtime_creds)
     if chosen in ("auto", "local"):
         try:
             patch = _compile_local_recipe(text, current_cfg)
@@ -611,6 +677,8 @@ def compile_recipe_instruction(
         current_cfg,
         ctx=ctx,
         backend=chosen,
+        atoms=atoms,
+        runtime_creds=runtime_creds,
     )
     step = {
         "id": f"s{uuid.uuid4().hex[:6]}",

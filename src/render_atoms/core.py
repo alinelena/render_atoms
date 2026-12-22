@@ -1967,11 +1967,14 @@ if typer is not None and ConfigDict is not None:
 
         model_config = ConfigDict(extra="forbid")
 
-        op: Literal["delete", "substitute", "add_atom", "add_molecule"]
+        op: Literal["delete", "substitute", "replace_group", "add_atom", "add_molecule"]
         query: Optional[str] = None
         element: Optional[str] = None
         molecule: Optional[str] = None
         molecule_source: Literal["auto", "ase", "file"] = "auto"
+        group: Optional[str] = None
+        group_source: Literal["auto", "builtin", "file"] = "auto"
+        dihedral_deg: float = 0.0
         position: Optional[tuple[float, float, float]] = None
         coord_mode: Literal["cartesian", "fractional", "relative"] = "cartesian"
         rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -1982,12 +1985,17 @@ if typer is not None and ConfigDict is not None:
         @model_validator(mode="after")
         def _validate_op_fields(self) -> "StructureOp":
             from render_atoms.selections import validate_query
-            from render_atoms.structure_edit import validate_element_symbol
+            from render_atoms.structure_edit import (
+                resolve_functional_group,
+                validate_element_symbol,
+            )
 
             if self.position is not None and not all(math.isfinite(float(c)) for c in self.position):
                 raise ValueError("StructureOp position must contain finite numbers.")
             if not all(math.isfinite(float(c)) for c in self.rotation_deg):
                 raise ValueError("StructureOp rotation_deg must contain finite numbers.")
+            if not math.isfinite(float(self.dihedral_deg)):
+                raise ValueError("StructureOp dihedral_deg must be a finite number.")
 
             if self.op == "delete":
                 if not self.query or not self.query.strip():
@@ -2000,6 +2008,28 @@ if typer is not None and ConfigDict is not None:
                 if not self.element or not self.element.strip():
                     raise ValueError("substitute op requires a non-empty 'element'.")
                 self.element = validate_element_symbol(self.element)
+            elif self.op == "replace_group":
+                if not self.query or not self.query.strip():
+                    raise ValueError("replace_group op requires a non-empty 'query'.")
+                self.query = validate_query(self.query)
+                if not self.group or not self.group.strip():
+                    raise ValueError("replace_group op requires a non-empty 'group'.")
+                grp = self.group.strip()
+                if self.group_source == "builtin":
+                    canon = resolve_functional_group(grp)
+                    if canon is None:
+                        raise ValueError(f"Unknown built-in functional group: {grp!r}.")
+                    self.group = canon
+                elif self.group_source == "auto":
+                    if Path(grp).expanduser().is_file():
+                        self.group = grp
+                    else:
+                        canon = resolve_functional_group(grp)
+                        if canon is None:
+                            raise ValueError(f"Unknown functional group or missing file: {grp!r}.")
+                        self.group = canon
+                else:
+                    self.group = grp
             elif self.op == "add_atom":
                 if not self.element or not self.element.strip():
                     raise ValueError("add_atom op requires a non-empty 'element'.")
@@ -3683,7 +3713,7 @@ if typer is not None:
         ] = None,
         agent_backend: Annotated[
             Optional[str],
-            typer.Option("--agent-backend", help="Selection/recipe agent backend: auto (default), local, agy, gemini-cli, claude-cli, codex-cli, custom-cmd, custom-url, gemini-api, openai-api, ollama."),
+            typer.Option("--agent-backend", help="Selection/recipe agent backend: auto (default), local, agy, gemini-cli, claude-cli, codex-cli, custom-cmd, custom-url, gemini-api, anthropic-api, openai-api, ollama."),
         ] = None,
         do_instruction: Annotated[
             Optional[str],
@@ -3699,7 +3729,7 @@ if typer is not None:
         ] = None,
         edit: Annotated[
             Optional[list[str]],
-            typer.Option("--edit", metavar="SPEC", help="Home-cell structure edit op: 'delete: QUERY', 'substitute: QUERY -> El', 'add-atom: El @ x,y,z ...', or 'add-mol: NAME_OR_PATH @ x,y,z ...' (repeatable)."),
+            typer.Option("--edit", metavar="SPEC", help="Home-cell structure edit op: 'delete: QUERY', 'substitute: QUERY -> El', 'replace-group: QUERY -> GROUP[; dihedral=DEG][; source=auto|builtin|file][; nowrap]', 'add-atom: El @ x,y,z ...', or 'add-mol: NAME_OR_PATH @ x,y,z ...' (repeatable)."),
         ] = None,
         save_structure_path: Annotated[
             Optional[Path],
@@ -4028,12 +4058,39 @@ if typer is not None:
                     cfg = evaluate_recipe(cfg, combined_steps, cell=recipe_cell)
 
                 if do_instruction is not None and do_instruction.strip():
+                    do_home_atoms = None
+                    if inp_path.is_file():
+                        try:
+                            from ase.io import read as ase_read
+                            from render_atoms.structure_edit import apply_structure_ops
+
+                            loaded_do = ase_read(str(inp_path), index=_parse_frame_index(cfg.frame))
+                            atoms_list_do = loaded_do if isinstance(loaded_do, list) else [loaded_do]
+                            if len(atoms_list_do) == 1:
+                                base_do_atoms = atoms_list_do[0].copy()
+                                if cfg.repeat is not None and any(base_do_atoms.pbc):
+                                    base_do_atoms = base_do_atoms.repeat(cfg.repeat)
+                                do_home_atoms = base_do_atoms
+                                enabled_do_ops = [op for op in cfg.structure_ops if op.enabled]
+                                if enabled_do_ops:
+                                    try:
+                                        do_home_atoms = apply_structure_ops(
+                                            base_do_atoms,
+                                            enabled_do_ops,
+                                            bond_scale=cfg.bond_scale,
+                                        )["atoms"]
+                                    except Exception:
+                                        do_home_atoms = base_do_atoms
+                        except Exception:
+                            do_home_atoms = None
+
                     res_do = compile_recipe_instruction(
                         do_instruction.strip(),
                         cfg,
                         ctx=None,
                         backend=agent_backend,
                         allow_llm=True,
+                        atoms=do_home_atoms,
                     )
                     do_step = res_do["step"]
                     combined_steps.append(do_step)

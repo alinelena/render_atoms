@@ -77,6 +77,17 @@ render-atoms examples/mofs/MOF-5.cif \
   --do "delete atoms 1-4, substitute Zn with Co, add CO molecule at 0.5, 0.5, 0.5 frac" \
   --save-recipe mof5_edit.yaml \
   --save-structure mof5_edited.cif
+
+# Functional-group replacement (built-in NH2, OH, CH3, NO2, COOH, CN, CHO, OCH3, CF3, SH, SO3H, F, Cl, Br, I, or fragment file):
+render-atoms examples/mofs/UiO66-para.cif \
+  --edit "replace-group: index 466 -> NH2; dihedral=0" \
+  --save-structure uio66_para_nh2.cif
+
+# LLM-assisted topology-aware edit via --do and selectable backend (e.g. agy, claude-cli, anthropic-api, openai-api, gemini-api):
+render-atoms examples/mofs/UiO66-para.cif \
+  --do "select the hydrogen meta to nitrogen on the guest ring and replace it with NH2" \
+  --agent-backend anthropic-api \
+  --save-structure uio66_para_nh2.cif
 ```
 
 ## Key CLI Flags
@@ -105,13 +116,13 @@ render-atoms examples/mofs/MOF-5.cif \
 | `--exposure <float>` | AgX exposure in EV stops. |
 | `--width`, `--height`, `--samples` | Output resolution and Cycles samples. |
 | `--select SPEC` | Repeatable per-group rule `'QUERY: key=val, ...'`. |
-| `--edit SPEC` | Repeatable home-cell structure edit (`delete`, `substitute`, `add_atom`, `add_molecule`; single-frame v1). |
+| `--edit SPEC` | Repeatable home-cell structure edit (`delete`, `substitute`, `replace-group`, `add-atom`, `add-mol`; single-frame v1). |
 | `--save-structure <path>` | Export the edited home-cell structure to a new file (refuses to overwrite `input_file`). |
 | `--ask`, `--agent <text>` | Natural-language selection/styling instruction. |
 | `--do <instruction>` | Natural-language scene edit compiled into a recipe step. |
 | `--recipe <path>` | Load and replay a YAML/JSON Scene Recipe Tape. |
 | `--save-recipe <path>` | Save the active recipe tape (steps) to YAML/JSON without exiting. |
-| `--agent-backend <name>` | `auto`, `local`, `agy`, `gemini-cli`, `claude-cli`, `codex-cli`, `custom-cmd`, `custom-url`, `gemini-api`, `openai-api`, `ollama`. |
+| `--agent-backend <name>` | `auto`, `local`, `agy`, `gemini-cli`, `claude-cli`, `codex-cli`, `custom-cmd`, `custom-url`, `gemini-api`, `anthropic-api`, `openai-api`, `ollama`. |
 | `--gui` | Launch the interactive Qt 6 / QML GUI with options preloaded. |
 | `--ui-theme <name>` | `light`, `dark`, `high-contrast-light`, `high-contrast-dark`, `deuteranopia`, `protanopia`, `tritanopia`, `achromatopsia`. |
 | `--list-presets` | Print available schemes, materials, representations, scenes, and light presets. |
@@ -152,7 +163,7 @@ steps:
   - `selections_clear` — boolean; clears existing selection rules **before** `selections_append`.
   - `selections_append` — list of `SelectionRule` dicts (`query`, `representation`, `material`, `color`, `color_scheme`, `atom_scale`, `bond_scale`, `opacity`, `polyhedron`, `polyhedron_opacity`, `polyhedron_edges`, `enabled`, `name`).
   - `structure_ops_clear` — boolean; clears existing structure edit ops **before** `structure_ops_append`.
-  - `structure_ops_append` — list of `StructureOp` dicts (`op`, `query`, `element`, `molecule`, `molecule_source`, `position`, `coord_mode`, `rotation_deg`, `wrap`, `enabled`, `name`).
+  - `structure_ops_append` — list of `StructureOp` dicts (`op`, `query`, `element`, `molecule`, `molecule_source`, `group`, `group_source`, `dihedral_deg`, `position`, `coord_mode`, `rotation_deg`, `wrap`, `enabled`, `name`).
 - **Disallowed keys:** `frames_dir`, `blend_out`, `rotate`, `ui_theme`, `input_file`, `blender`, `ffmpeg`, `export_only`.
 
 ### Selection Query Vocabulary
@@ -170,8 +181,8 @@ steps:
 
 ## GUI Workflow (`Edit` Popup — Ghost-Layer Diff Stage)
 1. Click **Edit** in the main toolbar (shows `Edit (N)` when enabled ops are active). Single-frame structures only; multi-frame trajectories display a banner with **Clear All Ops**.
-2. Click atoms directly in the live VTK viewport (`Shift+Click` for multi-select, drag >= 4px to orbit) or run a query in the **Edit** popup to highlight home-cell atoms (cyan halo; boundary picks also draw a tether line to the home atom).
-3. Use **Delete**, **Substitute**, or the **Add** form (`Atom`, `Molecule (ASE)`, or `Molecule (File)` with `cartesian`, `fractional`, or `relative` coordinates and optional rotation/wrap).
+2. Click atoms directly in the live VTK viewport (`Shift+Click` for multi-select, drag >= 4px to orbit), run a query, or use the **AI Assistant** card (`AI Select` / `AI Edit` with selectable CLI/API backends such as `agy`, `claude-cli`, `anthropic-api`, `openai-api`, `gemini-api`, and optional session-only `API...` credentials) — LLM prompts include the structure's ring and substituent topology with 1-based indices.
+3. Use **Delete**, **Substitute** (single element), **Replace Group** (built-in functional groups `NH2`, `OH`, `CH3`, `NO2`, `COOH`, `CN`, `CHO`, `OCH3`, `CF3`, `SH`, `SO3H`, `F`, `Cl`, `Br`, `I`, or fragment file with dihedral angle), or the **Add** form (`Atom`, `Molecule (ASE)`, or `Molecule (File)` with `cartesian`, `fractional`, or `relative` coordinates and optional rotation/wrap).
 4. Toggle **Show Diff** / **Diff** (HUD pill) to show or hide Ghost-Layer overlays: red wireframe vacancy ghosts, amber substitution halos, emerald added halos, and magenta steric clash indicators.
 5. Toggle, reorder (`↑`/`↓`), or remove (`×`) operation cards — every mutation validates transactionally against the live structure.
 6. Click **Save Structure As...** to export the clean home-cell structure to a new file (CIF, EXTXYZ, XYZ, POSCAR).

@@ -10,4 +10,4 @@ Modules:
   render_atoms.vtk_preview  Optional live VTK preview used by the GUI.
 """
 
-__version__ = "0.1"
+__version__ = "0.2"
