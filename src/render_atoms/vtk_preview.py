@@ -323,6 +323,218 @@ def _make_sphere_glyph_actor(
     return actor
 
 
+def _empty_edit_hud(multi_frame: bool = False) -> dict[str, Any]:
+    return {
+        "active": False,
+        "multi_frame": bool(multi_frame),
+        "formula_before": "",
+        "formula_after": "",
+        "delta_summary": "",
+        "clash_count": 0,
+    }
+
+
+def _compute_camera_params(
+    bbox_radius: float,
+    view_dir: tuple[float, float, float],
+    projection: str,
+    width: int,
+    height: int,
+    zoom: float = 1.0,
+) -> dict[str, Any]:
+    z = max(0.05, float(zoom))
+    aspect = float(width) / float(height) if height else 1.0
+    half_fov_h = math.atan(18.0 / 60.0)
+    half_fov_v = math.atan(math.tan(half_fov_h) / aspect)
+    limiting_half_fov = min(half_fov_h, half_fov_v)
+    fill_factor = 0.96
+    distance = (bbox_radius / fill_factor) / math.sin(limiting_half_fov)
+
+    v = np.asarray(view_dir, dtype=float)
+    n = float(np.linalg.norm(v))
+    cam_front = v / n if n > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=float)
+
+    if cam_front[2] > 0.999999:
+        cam_up = np.array([0.0, 1.0, 0.0], dtype=float)
+        cam_right = np.array([1.0, 0.0, 0.0], dtype=float)
+    elif cam_front[2] < -0.999999:
+        cam_up = np.array([0.0, -1.0, 0.0], dtype=float)
+        cam_right = np.array([1.0, 0.0, 0.0], dtype=float)
+    else:
+        ref_up = np.array([0.0, 1.0, 0.0], dtype=float)
+        if abs(float(np.dot(cam_front, ref_up))) > 0.999:
+            ref_up = np.array([0.0, 0.0, 1.0], dtype=float)
+        cam_right = np.cross(ref_up, cam_front)
+        cam_right /= float(np.linalg.norm(cam_right))
+        cam_up = np.cross(cam_front, cam_right)
+        cam_up /= float(np.linalg.norm(cam_up))
+
+    cam_pos = cam_front * distance
+    near_clip = max(0.1, distance - bbox_radius * 2.5)
+    far_clip = max(near_clip + 10.0, distance + bbox_radius * 2.5)
+
+    base_half_height = (bbox_radius / fill_factor) if aspect >= 1.0 else (bbox_radius / fill_factor) / aspect
+    parallel_scale = float(base_half_height / z)
+    zoomed_half_fov_v = math.atan(math.tan(half_fov_v) / z)
+    tan_half_fov_v = float(math.tan(zoomed_half_fov_v))
+    tan_half_fov_h = float(tan_half_fov_v * aspect)
+
+    return {
+        "cam_pos": cam_pos,
+        "cam_right": cam_right,
+        "cam_up": cam_up,
+        "cam_front": cam_front,
+        "distance": float(distance),
+        "aspect": aspect,
+        "projection": str(projection),
+        "parallel_scale": parallel_scale,
+        "tan_half_fov_v": tan_half_fov_v,
+        "tan_half_fov_h": tan_half_fov_h,
+        "near_clip": float(near_clip),
+        "far_clip": float(far_clip),
+        "view_angle_deg": float(math.degrees(2.0 * zoomed_half_fov_v)),
+    }
+
+
+def pick_atom_at_normalized_pos(
+    nx: float,
+    ny: float,
+    pick_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Pure-NumPy analytical ray-sphere picker against an immutable pick_snapshot.
+
+    ``nx, ny`` are in ``[0.0, 1.0]`` with origin at the top-left of the rendered image.
+    """
+    if not pick_snapshot:
+        return {"hit": False}
+    ren_w = int(pick_snapshot.get("ren_w", 0))
+    ren_h = int(pick_snapshot.get("ren_h", 0))
+    if ren_w <= 0 or ren_h <= 0:
+        return {"hit": False}
+    if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+        return {"hit": False}
+
+    vis_pos = pick_snapshot.get("vis_positions")
+    vis_rad = pick_snapshot.get("vis_radii")
+    if vis_pos is None or vis_rad is None or len(vis_pos) == 0:
+        return {"hit": False}
+
+    cam = pick_snapshot["cam_params"]
+    cam_pos = np.asarray(cam["cam_pos"], dtype=float)
+    cam_right = np.asarray(cam["cam_right"], dtype=float)
+    cam_up = np.asarray(cam["cam_up"], dtype=float)
+    cam_front = np.asarray(cam["cam_front"], dtype=float)
+    rot = np.asarray(pick_snapshot["rot"], dtype=float)
+    translate = np.asarray(pick_snapshot["translate"], dtype=float)
+
+    ndc_x = 2.0 * float(nx) - 1.0
+    ndc_y = 1.0 - 2.0 * float(ny)
+
+    if cam["projection"] == "orthographic":
+        ps = float(cam["parallel_scale"])
+        aspect = float(cam["aspect"])
+        ray_origin = cam_pos + (ndc_x * ps * aspect) * cam_right + (ndc_y * ps) * cam_up
+        ray_dir = -cam_front
+    else:
+        th = float(cam["tan_half_fov_h"])
+        tv = float(cam["tan_half_fov_v"])
+        ray_origin = cam_pos
+        d_raw = -cam_front + (ndc_x * th) * cam_right + (ndc_y * tv) * cam_up
+        dn = float(np.linalg.norm(d_raw))
+        if dn < 1e-12:
+            return {"hit": False}
+        ray_dir = d_raw / dn
+
+    # Transform ray into unrotated frame space: world = rot @ local + translate
+    ro = rot.T @ (ray_origin - translate)
+    rd = rot.T @ ray_dir
+    rd_norm2 = float(np.dot(rd, rd))
+    if rd_norm2 < 1e-12:
+        return {"hit": False}
+
+    oc = ro[None, :] - np.asarray(vis_pos, dtype=float)
+    r = np.asarray(vis_rad, dtype=float)
+    b = oc @ rd
+    c = np.einsum("ij,ij->i", oc, oc) - r * r
+    disc = b * b - rd_norm2 * c
+    valid = disc >= 0.0
+    if not np.any(valid):
+        return {"hit": False}
+
+    sqrt_disc = np.zeros_like(disc)
+    sqrt_disc[valid] = np.sqrt(disc[valid])
+    t_near = (-b - sqrt_disc) / rd_norm2
+    t_far = (-b + sqrt_disc) / rd_norm2
+    t_hit = np.where(t_near > 1e-6, t_near, t_far)
+    hit_mask = valid & (t_hit > 1e-6)
+    if not np.any(hit_mask):
+        return {"hit": False}
+
+    t_candidates = np.where(hit_mask, t_hit, np.inf)
+    t_min = float(np.min(t_candidates))
+    near_idxs = np.flatnonzero(t_candidates <= t_min + 1e-5)
+    is_bnd_list = pick_snapshot["vis_is_boundary"]
+    vis_idx = int(min(near_idxs, key=lambda idx: (bool(is_bnd_list[int(idx)]), float(t_candidates[int(idx)]))))
+    home_idx = int(pick_snapshot["vis_home_indices"][vis_idx])
+    is_bnd = bool(pick_snapshot["vis_is_boundary"][vis_idx])
+    sym = str(pick_snapshot["vis_symbols"][vis_idx])
+
+    raw_home_pos = np.asarray(pick_snapshot["raw_home_pos"], dtype=float)
+    home_centered_pos = np.asarray(pick_snapshot["home_centered_pos"], dtype=float)
+    pos_raw = raw_home_pos[home_idx].tolist() if home_idx < len(raw_home_pos) else [0.0, 0.0, 0.0]
+    pos_home_vis = (
+        home_centered_pos[home_idx].tolist()
+        if home_idx < len(home_centered_pos)
+        else vis_pos[vis_idx].tolist()
+    )
+    pos_vis = np.asarray(vis_pos[vis_idx], dtype=float).tolist()
+
+    pos_frac: Optional[list[float]] = None
+    if bool(pick_snapshot.get("has_cell")) and home_idx < len(raw_home_pos):
+        cell = np.asarray(pick_snapshot["home_cell"], dtype=float)
+        if abs(float(np.linalg.det(cell))) > 1e-6:
+            pos_frac = (raw_home_pos[home_idx] @ np.linalg.inv(cell)).tolist()
+
+    return {
+        "hit": True,
+        "visual_index": vis_idx,
+        "home_index": home_idx,
+        "symbol": sym,
+        "pos_raw": [float(v) for v in pos_raw],
+        "pos_frac": [float(v) for v in pos_frac] if pos_frac is not None else None,
+        "pos_visual": [float(v) for v in pos_vis],
+        "pos_home_visual": [float(v) for v in pos_home_vis],
+        "is_boundary_copy": is_bnd,
+    }
+
+
+def _ops_cache_key(structure_ops: list[Any] | None) -> tuple[Any, ...]:
+    items: list[tuple[Any, ...]] = []
+    for raw in structure_ops or []:
+        if hasattr(raw, "model_dump"):
+            d = raw.model_dump()
+        elif isinstance(raw, dict):
+            d = raw
+        else:
+            continue
+        if not d.get("enabled", True):
+            continue
+        pos = d.get("position")
+        rot = d.get("rotation_deg") or (0.0, 0.0, 0.0)
+        items.append((
+            str(d.get("op", "")),
+            d.get("query"),
+            d.get("element"),
+            d.get("molecule"),
+            str(d.get("molecule_source", "auto")),
+            tuple(round(float(c), 8) for c in pos) if pos is not None else None,
+            str(d.get("coord_mode", "cartesian")),
+            tuple(round(float(c), 8) for c in rot),
+            bool(d.get("wrap", True)),
+        ))
+    return tuple(items)
+
+
 class VtkImageProvider(QQuickImageProvider):
     """Serves the latest offscreen-rendered VTK QImage to QML via image://vtk/..."""
 
@@ -408,12 +620,18 @@ class VtkStructureRenderer:
         self._frame_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._actors_key: Optional[tuple[Any, ...]] = None
         self._actors: list[vtkActor] = []
+        self._overlay_actors: list[vtkActor] = []
+        self._overlay_key: Optional[tuple[Any, ...]] = None
+        self._base_has_transparency: bool = False
+        self._vis_pick_atoms: list[dict[str, Any]] = []
         self._gizmo_actors: list[vtkActor] = []
         self._ibl_scale_cached: Optional[float] = None
         self._lighting_key: Optional[tuple[Any, ...]] = None
         self._use_fxaa: Optional[bool] = None
         self._max_atom_radius: float = 1.5
         self._active_size: tuple[int, int] = (640, 480)
+        self.last_edit_hud: dict[str, Any] = _empty_edit_hud()
+        self.last_pick_snapshot: dict[str, Any] = {}
 
     def close(self) -> None:
         """Release any bound GL/EGL context and finalize the offscreen render window."""
@@ -495,14 +713,52 @@ class VtkStructureRenderer:
         repeat = tuple(cfg.repeat) if cfg.repeat is not None else None
         bond_scale = round(float(cfg.bond_scale), 4)
         boundary = cfg.boundary
-        fkey = (frame_idx, repeat, bond_scale, boundary)
+        ops_key = _ops_cache_key(cfg.structure_ops)
+        fkey = (frame_idx, repeat, bond_scale, boundary, ops_key)
         cached = self._frame_cache.get(fkey)
         if cached is not None:
             return fkey, cached
 
+        base_at = self._atoms_list[frame_idx].copy()
+        if repeat is not None and any(base_at.pbc):
+            base_at = base_at.repeat(repeat)
+
+        if len(self._atoms_list) > 1:
+            edit_atoms = base_at
+            atom_statuses = ["unchanged"] * len(edit_atoms)
+            deleted_ghosts: list[dict[str, Any]] = []
+            clashes: list[dict[str, Any]] = []
+            edit_hud = _empty_edit_hud(multi_frame=True)
+        elif ops_key:
+            from render_atoms.structure_edit import apply_structure_ops
+
+            enabled_ops = [
+                op for op in (cfg.structure_ops or [])
+                if (op.enabled if hasattr(op, "enabled") else (op.get("enabled", True) if isinstance(op, dict) else True))
+            ]
+            edit_res = apply_structure_ops(base_at, enabled_ops, bond_scale=float(cfg.bond_scale))
+            edit_atoms = edit_res["atoms"]
+            atom_statuses = list(edit_res["atom_statuses"])
+            deleted_ghosts = list(edit_res["deleted_ghosts"])
+            clashes = list(edit_res["clashes"])
+            edit_hud = {
+                "active": True,
+                "multi_frame": False,
+                "formula_before": str(edit_res["formula_before"]),
+                "formula_after": str(edit_res["formula_after"]),
+                "delta_summary": str(edit_res["delta_summary"]),
+                "clash_count": int(edit_res["clash_count"]),
+            }
+        else:
+            edit_atoms = base_at
+            atom_statuses = ["unchanged"] * len(edit_atoms)
+            deleted_ghosts = []
+            clashes = []
+            edit_hud = _empty_edit_hud(multi_frame=False)
+
         rf = rm._extract_frame_raw(
-            self._atoms_list[frame_idx],
-            repeat=repeat,
+            edit_atoms,
+            repeat=None,
             bond_scale=float(cfg.bond_scale),
             boundary_mode=boundary,
         )
@@ -520,15 +776,49 @@ class VtkStructureRenderer:
             center = 0.5 * (cell[0] + cell[1] + cell[2])
             cell_corners = corners_frac @ cell - center
             cell_edges = unit_cell_edges
+        elif len(self._atoms_list) == 1:
+            center = 0.5 * (rf["raw_pos"].min(axis=0) + rf["raw_pos"].max(axis=0))
+            cell_corners = np.zeros((0, 3), dtype=float)
+            cell_edges = []
         else:
             center = self._global_nonp_center if self._global_nonp_center is not None else np.zeros(3)
             cell_corners = np.zeros((0, 3), dtype=float)
             cell_edges = []
 
         pos_arr = rf["raw_pos"] - center
+
+        # Compute 1-to-1 aligned home atom positions (immune to seen_coords dedup)
+        home_wrapped = edit_atoms.copy()
+        if rf["has_cell"] and boundary == "vesta":
+            home_wrapped.wrap(eps=1e-5)
+        home_centered_pos = np.array(home_wrapped.get_positions(), dtype=float) - center
+        raw_home_pos = np.array(edit_atoms.get_positions(), dtype=float)
+
+        # Wrap deleted ghosts identically in vesta mode
+        deleted_ghosts_centered: list[dict[str, Any]] = []
+        if deleted_ghosts:
+            from ase import Atoms as AseAtoms
+
+            ghost_at = AseAtoms(
+                symbols=[g["symbol"] for g in deleted_ghosts],
+                positions=[g["pos"] for g in deleted_ghosts],
+                cell=edit_atoms.get_cell(),
+                pbc=edit_atoms.pbc,
+            )
+            if rf["has_cell"] and boundary == "vesta":
+                ghost_at.wrap(eps=1e-5)
+            g_pos_centered = np.array(ghost_at.get_positions(), dtype=float) - center
+            for g, gp in zip(deleted_ghosts, g_pos_centered):
+                deleted_ghosts_centered.append({
+                    "symbol": str(g["symbol"]),
+                    "pos": [float(c) for c in gp],
+                    "orig_index": int(g["orig_index"]),
+                })
+
         syms = rf["symbols"]
         cut_arr = rf["cutoffs"]
         home_indices = rf["home_indices"]
+        is_boundary_list = list(rf.get("is_boundary") or [i >= int(rf["n_home"]) for i in range(len(syms))])
         metal_has_ligand = rf["metal_has_ligand"]
         n_expanded = len(syms)
         bonds: list[dict] = []
@@ -564,7 +854,15 @@ class VtkStructureRenderer:
             "atoms": [{"symbol": sym, "pos": [float(c) for c in pos]} for sym, pos in zip(syms, pos_arr)],
             "bonds": bonds,
             "home_indices": list(home_indices),
-            "n_home": int(rf["n_home"]),
+            "is_boundary": is_boundary_list,
+            "n_home": int(len(edit_atoms)),
+            "home_centered_pos": home_centered_pos,
+            "raw_home_pos": raw_home_pos,
+            "home_cell": np.array(cell, dtype=float),
+            "atom_statuses": atom_statuses,
+            "deleted_ghosts_centered": deleted_ghosts_centered,
+            "clashes": clashes,
+            "edit_hud": edit_hud,
             "cell_corners": [[float(c) for c in pt] for pt in cell_corners],
             "cell_edges": cell_edges,
             "bbox_radius": frame_bbox_r,
@@ -620,13 +918,18 @@ class VtkStructureRenderer:
         else:
             theta_res, phi_res, tube_sides = 24, 16, 12
 
+        has_transparency = False
+        vis_pick_atoms: list[dict[str, Any]] = []
+        home_indices_frame = frame.get("home_indices", list(range(len(atoms))))
+        is_bnd_frame = frame.get("is_boundary", [i >= int(frame.get("n_home", len(atoms))) for i in range(len(atoms))])
+
         if cfg.selections:
             from render_atoms.selections import resolve_frame_styles
 
             resolved = resolve_frame_styles(
                 atoms=atoms,
                 bonds=bonds,
-                home_indices=frame.get("home_indices", list(range(len(atoms)))),
+                home_indices=home_indices_frame,
                 n_home=int(frame.get("n_home", len(atoms))),
                 base_color_scheme=cfg.color_scheme,
                 base_material=cfg.material,
@@ -634,17 +937,23 @@ class VtkStructureRenderer:
                 base_atom_color_overrides=atom_color_overrides,
                 selections=list(cfg.selections),
                 non_metals=rm.NON_METALS,
+                is_boundary=is_bnd_frame,
             )
             style_table = resolved["style_table"]
             vis_atoms = resolved["atoms"]
             vis_bonds = resolved["bonds"]
             self._max_atom_radius = float(resolved["max_radius"])
             has_transparency = bool(resolved["has_transparency"])
-            if has_transparency:
-                self._renderer.SetUseDepthPeeling(True)
-                self._renderer.SetMaximumNumberOfPeels(8)
-            else:
-                self._renderer.SetUseDepthPeeling(False)
+            for va in vis_atoms:
+                rr = float(style_table[va["style_id"]]["radius"])
+                vis_pick_atoms.append({
+                    "pos": list(va["pos"]),
+                    "home_index": int(va["home_index"]),
+                    "is_boundary": bool(va["is_boundary"]),
+                    "symbol": str(va["symbol"]),
+                    "render_radius": rr,
+                    "pick_radius": max(rr, 0.35),
+                })
 
             atoms_by_style: dict[str, list[list[float]]] = {}
             for a in vis_atoms:
@@ -766,6 +1075,18 @@ class VtkStructureRenderer:
             )
             bond_radius = rm._representation_bond_radius(cfg.representation)
 
+            for i, a in enumerate(atoms):
+                sym = a["symbol"]
+                rr = float(element_styles[sym]["radius"])
+                vis_pick_atoms.append({
+                    "pos": list(a["pos"]),
+                    "home_index": int(home_indices_frame[i]),
+                    "is_boundary": bool(is_bnd_frame[i]),
+                    "symbol": str(sym),
+                    "render_radius": rr,
+                    "pick_radius": max(rr, 0.35),
+                })
+
             # Group atoms by element
             atoms_by_el: dict[str, list[list[float]]] = {}
             for a in atoms:
@@ -835,7 +1156,149 @@ class VtkStructureRenderer:
                 self._renderer.AddActor(cell_actor)
                 self._actors.append(cell_actor)
 
+        self._base_has_transparency = bool(has_transparency) or (cfg.material == "glass")
+        self._vis_pick_atoms = vis_pick_atoms
         self._actors_key = actors_key
+
+    def _ensure_overlay_actors(
+        self,
+        traj_key: tuple[Any, ...],
+        frame_key: tuple[Any, ...],
+        frame: dict[str, Any],
+        picked_home_indices: tuple[int, ...] = (),
+        pick_tether: Optional[tuple[tuple[float, float, float], tuple[float, float, float]]] = None,
+        show_diff: bool = True,
+    ) -> None:
+        picked_tuple = tuple(sorted(set(int(i) for i in (picked_home_indices or ()))))
+        tether_key = (
+            (
+                tuple(round(float(c), 5) for c in pick_tether[0]),
+                tuple(round(float(c), 5) for c in pick_tether[1]),
+            )
+            if pick_tether is not None
+            else None
+        )
+        overlay_key = (
+            traj_key,
+            frame_key,
+            self._actors_key,
+            picked_tuple,
+            tether_key,
+            bool(show_diff),
+        )
+        if overlay_key == self._overlay_key:
+            return
+
+        for actor in self._overlay_actors:
+            self._renderer.RemoveActor(actor)
+        self._overlay_actors.clear()
+
+        def _add_unlit_halos(
+            pts_by_radius: dict[float, list[list[float]]],
+            color: tuple[float, float, float],
+            opacity: float,
+            wireframe: bool = False,
+        ) -> None:
+            for rad, pos_list in sorted(pts_by_radius.items()):
+                actor = _make_sphere_glyph_actor(pos_list, radius=rad, theta_res=16, phi_res=12)
+                if actor is None:
+                    continue
+                prop = actor.GetProperty()
+                prop.LightingOff()
+                prop.SetColor(*color)
+                prop.SetOpacity(opacity)
+                if wireframe:
+                    prop.SetRepresentationToWireframe()
+                    prop.SetLineWidth(1.5)
+                self._renderer.AddActor(actor)
+                self._overlay_actors.append(actor)
+
+        picked_set = set(picked_tuple)
+        atom_statuses = frame.get("atom_statuses") or []
+        picked_groups: dict[float, list[list[float]]] = {}
+        sub_groups: dict[float, list[list[float]]] = {}
+        add_groups: dict[float, list[list[float]]] = {}
+
+        for va in self._vis_pick_atoms:
+            hi = int(va["home_index"])
+            eff_r = max(float(va["render_radius"]), 0.35)
+            pos = va["pos"]
+            if hi in picked_set:
+                picked_groups.setdefault(round(eff_r * 1.32, 4), []).append(pos)
+            if show_diff and hi < len(atom_statuses):
+                st = atom_statuses[hi]
+                if st == "substituted":
+                    sub_groups.setdefault(round(eff_r * 1.28, 4), []).append(pos)
+                elif st == "added":
+                    add_groups.setdefault(round(eff_r * 1.26, 4), []).append(pos)
+
+        # Picked selection halos (always visible even when show_diff=False)
+        _add_unlit_halos(picked_groups, (0.06, 0.78, 0.94), 0.42)
+
+        # Boundary-to-home tether (always visible when pick_tether is set)
+        if pick_tether is not None:
+            tether_actor = _make_tube_actor([pick_tether], radius=0.055, sides=8)
+            if tether_actor is not None:
+                tp = tether_actor.GetProperty()
+                tp.LightingOff()
+                tp.SetColor(0.06, 0.78, 0.94)
+                tp.SetOpacity(0.90)
+                self._renderer.AddActor(tether_actor)
+                self._overlay_actors.append(tether_actor)
+
+        if show_diff:
+            _add_unlit_halos(sub_groups, (0.96, 0.68, 0.14), 0.38)
+            _add_unlit_halos(add_groups, (0.14, 0.80, 0.54), 0.36)
+
+            # Red wireframe vacancy ghosts
+            ghosts = frame.get("deleted_ghosts_centered") or []
+            if ghosts:
+                from ase.data import atomic_numbers, covalent_radii
+
+                ghost_groups: dict[float, list[list[float]]] = {}
+                for g in ghosts:
+                    z = int(atomic_numbers.get(str(g["symbol"]), 6))
+                    cov_r = float(covalent_radii[z]) if z > 0 else 0.75
+                    rad = round(max(0.45, 0.60 * cov_r), 4)
+                    ghost_groups.setdefault(rad, []).append(g["pos"])
+                _add_unlit_halos(ghost_groups, (0.95, 0.24, 0.24), 0.55, wireframe=True)
+
+            # Magenta minimum-image steric clash tubes (and sphere markers for dist < 1e-4)
+            clashes = frame.get("clashes") or []
+            if clashes:
+                home_centered = frame.get("home_centered_pos")
+                clash_segs: list[tuple[list[float], list[float]]] = []
+                zero_pts: list[list[float]] = []
+                for c in clashes:
+                    ci = int(c["i"])
+                    if home_centered is None or ci >= len(home_centered):
+                        continue
+                    pi = home_centered[ci]
+                    if float(c.get("dist", 0.0)) < 1e-4:
+                        zero_pts.append([float(pi[0]), float(pi[1]), float(pi[2])])
+                    else:
+                        vec = c["vec"]
+                        pj = [float(pi[0] + vec[0]), float(pi[1] + vec[1]), float(pi[2] + vec[2])]
+                        clash_segs.append(([float(pi[0]), float(pi[1]), float(pi[2])], pj))
+                if clash_segs:
+                    clash_actor = _make_tube_actor(clash_segs, radius=0.06, sides=8)
+                    if clash_actor is not None:
+                        cp = clash_actor.GetProperty()
+                        cp.LightingOff()
+                        cp.SetColor(1.0, 0.14, 0.48)
+                        cp.SetOpacity(0.95)
+                        self._renderer.AddActor(clash_actor)
+                        self._overlay_actors.append(clash_actor)
+                if zero_pts:
+                    _add_unlit_halos({0.35: zero_pts}, (1.0, 0.14, 0.48), 0.85)
+
+        if self._base_has_transparency or bool(self._overlay_actors):
+            self._renderer.SetUseDepthPeeling(True)
+            self._renderer.SetMaximumNumberOfPeels(8)
+        else:
+            self._renderer.SetUseDepthPeeling(False)
+
+        self._overlay_key = overlay_key
 
     def _apply_transform(
         self,
@@ -855,6 +1318,8 @@ class VtkStructureRenderer:
         mat.SetElement(2, 3, float(translate[2]))
         for actor in self._actors:
             actor.SetUserMatrix(mat)
+        for actor in self._overlay_actors:
+            actor.SetUserMatrix(mat)
 
     def _apply_camera(
         self,
@@ -865,53 +1330,23 @@ class VtkStructureRenderer:
         height: int,
         zoom: float = 1.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        z = max(0.05, float(zoom))
+        cam_p = _compute_camera_params(bbox_radius, view_dir, projection, width, height, zoom=zoom)
         cam = self._renderer.GetActiveCamera()
-        aspect = width / height if height else 1.0
-        half_fov_h = math.atan(18.0 / 60.0)
-        half_fov_v = math.atan(math.tan(half_fov_h) / aspect)
-        limiting_half_fov = min(half_fov_h, half_fov_v)
-        fill_factor = 0.96
-        distance = (bbox_radius / fill_factor) / math.sin(limiting_half_fov)
-
-        v = np.asarray(view_dir, dtype=float)
-        n = float(np.linalg.norm(v))
-        cam_front = v / n if n > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=float)
-
-        # Match Blender VESTA identity orientation when viewing along +c / -c
-        if cam_front[2] > 0.999999:
-            cam_up = np.array([0.0, 1.0, 0.0], dtype=float)
-            cam_right = np.array([1.0, 0.0, 0.0], dtype=float)
-        elif cam_front[2] < -0.999999:
-            cam_up = np.array([0.0, -1.0, 0.0], dtype=float)
-            cam_right = np.array([1.0, 0.0, 0.0], dtype=float)
-        else:
-            ref_up = np.array([0.0, 1.0, 0.0], dtype=float)
-            if abs(float(np.dot(cam_front, ref_up))) > 0.999:
-                ref_up = np.array([0.0, 0.0, 1.0], dtype=float)
-            cam_right = np.cross(ref_up, cam_front)
-            cam_right /= float(np.linalg.norm(cam_right))
-            cam_up = np.cross(cam_front, cam_right)
-            cam_up /= float(np.linalg.norm(cam_up))
-
-        cam_pos = cam_front * distance
+        cam_pos = cam_p["cam_pos"]
+        cam_up = cam_p["cam_up"]
         cam.SetPosition(float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
         cam.SetFocalPoint(0.0, 0.0, 0.0)
         cam.SetViewUp(float(cam_up[0]), float(cam_up[1]), float(cam_up[2]))
-        near_clip = max(0.1, distance - bbox_radius * 2.5)
-        far_clip = max(near_clip + 10.0, distance + bbox_radius * 2.5)
-        cam.SetClippingRange(near_clip, far_clip)
+        cam.SetClippingRange(cam_p["near_clip"], cam_p["far_clip"])
 
-        if projection == "orthographic":
+        if cam_p["projection"] == "orthographic":
             cam.ParallelProjectionOn()
-            base_half_height = (bbox_radius / fill_factor) if aspect >= 1.0 else (bbox_radius / fill_factor) / aspect
-            cam.SetParallelScale(float(base_half_height / z))
+            cam.SetParallelScale(cam_p["parallel_scale"])
         else:
             cam.ParallelProjectionOff()
-            zoomed_half_fov_v = math.atan(math.tan(half_fov_v) / z)
-            cam.SetViewAngle(float(math.degrees(2.0 * zoomed_half_fov_v)))
+            cam.SetViewAngle(cam_p["view_angle_deg"])
 
-        return cam_right, cam_up, cam_front
+        return cam_p["cam_right"], cam_p["cam_up"], cam_p["cam_front"]
 
     def _clear_gizmos(self) -> None:
         for actor in self._gizmo_actors:
@@ -1183,6 +1618,9 @@ class VtkStructureRenderer:
         reflect_lights: bool = True,
         show_lights: bool = False,
         show_axes: bool = True,
+        picked_home_indices: tuple[int, ...] = (),
+        pick_tether: Optional[tuple[tuple[float, float, float], tuple[float, float, float]]] = None,
+        show_diff: bool = True,
     ) -> tuple[QImage, str, int, int]:
         t0 = time.perf_counter()
 
@@ -1217,7 +1655,7 @@ class VtkStructureRenderer:
         traj_key, total_frames = self._ensure_trajectory(cfg)
         clamped_idx = max(0, min(int(frame_index), total_frames - 1))
         frame_key, frame = self._ensure_frame(cfg, clamped_idx)
-        bbox_radius = max(self._global_bbox_r, float(frame["bbox_radius"]))
+        bbox_radius = float(frame["bbox_radius"]) if total_frames == 1 else max(self._global_bbox_r, float(frame["bbox_radius"]))
 
         self._ensure_actors(cfg, traj_key, frame_key, frame, bbox_radius, reflect_materials=reflect_materials)
         rep_bbox_r = max(
@@ -1227,9 +1665,26 @@ class VtkStructureRenderer:
         )
         bbox_radius = max(bbox_radius, rep_bbox_r)
 
+        self._ensure_overlay_actors(
+            traj_key,
+            frame_key,
+            frame,
+            picked_home_indices=picked_home_indices,
+            pick_tether=pick_tether,
+            show_diff=show_diff,
+        )
+
         rx, ry, rz = cfg.effective_rotation()
         self._apply_transform(rx, ry, rz, translate=cfg.translate)
 
+        cam_params = _compute_camera_params(
+            bbox_radius,
+            cfg.view_dir,
+            cfg.projection,
+            ren_w,
+            ren_h,
+            zoom=float(cfg.zoom),
+        )
         cam_right, cam_up, cam_front = self._apply_camera(
             bbox_radius,
             cfg.view_dir,
@@ -1238,6 +1693,40 @@ class VtkStructureRenderer:
             ren_h,
             zoom=float(cfg.zoom),
         )
+
+        # Fresh immutable snapshots for cross-thread queued emission
+        self.last_edit_hud = dict(frame.get("edit_hud") or _empty_edit_hud())
+        rot_mat = rm._rotation_matrix_xyz(rx, ry, rz)
+        vis_pos_arr = (
+            np.array([va["pos"] for va in self._vis_pick_atoms], dtype=np.float64)
+            if self._vis_pick_atoms
+            else np.zeros((0, 3), dtype=np.float64)
+        )
+        vis_rad_arr = (
+            np.array([va["pick_radius"] for va in self._vis_pick_atoms], dtype=np.float64)
+            if self._vis_pick_atoms
+            else np.zeros((0,), dtype=np.float64)
+        )
+        self.last_pick_snapshot = {
+            "ren_w": int(ren_w),
+            "ren_h": int(ren_h),
+            "cam_params": {
+                k: (v.copy() if isinstance(v, np.ndarray) else v)
+                for k, v in cam_params.items()
+            },
+            "rot": rot_mat.copy(),
+            "translate": (float(cfg.translate[0]), float(cfg.translate[1]), float(cfg.translate[2])),
+            "vis_positions": vis_pos_arr,
+            "vis_radii": vis_rad_arr,
+            "vis_home_indices": [int(va["home_index"]) for va in self._vis_pick_atoms],
+            "vis_is_boundary": [bool(va["is_boundary"]) for va in self._vis_pick_atoms],
+            "vis_symbols": [str(va["symbol"]) for va in self._vis_pick_atoms],
+            "n_home": int(frame.get("n_home", 0)),
+            "home_centered_pos": np.array(frame["home_centered_pos"], dtype=np.float64, copy=True),
+            "raw_home_pos": np.array(frame["raw_home_pos"], dtype=np.float64, copy=True),
+            "home_cell": np.array(frame["home_cell"], dtype=np.float64, copy=True),
+            "has_cell": bool(frame.get("has_cell", False)),
+        }
         lighting = rm._build_lighting_payload(cfg)
         self._apply_lighting(
             bbox_radius,

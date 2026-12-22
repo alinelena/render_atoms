@@ -55,6 +55,30 @@ render-atoms examples/mofs/MIL-53.cif \
   --output mil53.png
 ```
 
+### 3. Non-destructive structure editing (`--edit` / `--save-structure`)
+
+Edit single-frame structures (home-cell operations, non-destructive — never overwrites the input file) with Ghost-Layer diff preview or clean export:
+
+```bash
+# Delete guest water, substitute metals with Co, add an H2O molecule, and export a new CIF:
+render-atoms examples/mofs/UiO66-para.cif \
+  --edit "delete: water" \
+  --edit "substitute: metals -> Co" \
+  --edit "add-mol: H2O @ 0.5,0.5,0.5; mode=frac; rot=0,45,0" \
+  --save-structure uio66_co_h2o.cif
+
+# Edit and inspect Stage 1 JSON or open in the GUI with the Ghost-Layer diff overlay:
+render-atoms examples/mofs/MOF-5.cif \
+  --edit "add-atom: Li @ 1.5,0,0; mode=relative; query=metals" \
+  --gui
+
+# Structure edits via Scene Recipe Tape natural language:
+render-atoms examples/mofs/MOF-5.cif \
+  --do "delete atoms 1-4, substitute Zn with Co, add CO molecule at 0.5, 0.5, 0.5 frac" \
+  --save-recipe mof5_edit.yaml \
+  --save-structure mof5_edited.cif
+```
+
 ## Key CLI Flags
 
 | Flag | Purpose |
@@ -81,6 +105,8 @@ render-atoms examples/mofs/MIL-53.cif \
 | `--exposure <float>` | AgX exposure in EV stops. |
 | `--width`, `--height`, `--samples` | Output resolution and Cycles samples. |
 | `--select SPEC` | Repeatable per-group rule `'QUERY: key=val, ...'`. |
+| `--edit SPEC` | Repeatable home-cell structure edit (`delete`, `substitute`, `add_atom`, `add_molecule`; single-frame v1). |
+| `--save-structure <path>` | Export the edited home-cell structure to a new file (refuses to overwrite `input_file`). |
 | `--ask`, `--agent <text>` | Natural-language selection/styling instruction. |
 | `--do <instruction>` | Natural-language scene edit compiled into a recipe step. |
 | `--recipe <path>` | Load and replay a YAML/JSON Scene Recipe Tape. |
@@ -125,6 +151,8 @@ steps:
   - `orientation` — kept unexpanded in the tape; evaluated cell-aware (`3/4`, `a`, `b`, `c`, `a*`, `b*`, `c*`), resetting `rotate=(0,0,0)` and `view_dir=(0,0,1)`.
   - `selections_clear` — boolean; clears existing selection rules **before** `selections_append`.
   - `selections_append` — list of `SelectionRule` dicts (`query`, `representation`, `material`, `color`, `color_scheme`, `atom_scale`, `bond_scale`, `opacity`, `polyhedron`, `polyhedron_opacity`, `polyhedron_edges`, `enabled`, `name`).
+  - `structure_ops_clear` — boolean; clears existing structure edit ops **before** `structure_ops_append`.
+  - `structure_ops_append` — list of `StructureOp` dicts (`op`, `query`, `element`, `molecule`, `molecule_source`, `position`, `coord_mode`, `rotation_deg`, `wrap`, `enabled`, `name`).
 - **Disallowed keys:** `frames_dir`, `blend_out`, `rotate`, `ui_theme`, `input_file`, `blender`, `ffmpeg`, `export_only`.
 
 ### Selection Query Vocabulary
@@ -139,3 +167,12 @@ steps:
 4. Click **Snap Base** to capture the current live scene as the tape's base.
 5. Click **Apply** / **OK** to evaluate the tape onto the live VTK preview, or **Cancel** to roll back completely.
 6. Use **Save Recipe...** / **Load Recipe...** to persist and replay tapes across sessions and structures.
+
+## GUI Workflow (`Edit` Popup — Ghost-Layer Diff Stage)
+1. Click **Edit** in the main toolbar (shows `Edit (N)` when enabled ops are active). Single-frame structures only; multi-frame trajectories display a banner with **Clear All Ops**.
+2. Click atoms directly in the live VTK viewport (`Shift+Click` for multi-select, drag >= 4px to orbit) or run a query in the **Edit** popup to highlight home-cell atoms (cyan halo; boundary picks also draw a tether line to the home atom).
+3. Use **Delete**, **Substitute**, or the **Add** form (`Atom`, `Molecule (ASE)`, or `Molecule (File)` with `cartesian`, `fractional`, or `relative` coordinates and optional rotation/wrap).
+4. Toggle **Show Diff** / **Diff** (HUD pill) to show or hide Ghost-Layer overlays: red wireframe vacancy ghosts, amber substitution halos, emerald added halos, and magenta steric clash indicators.
+5. Toggle, reorder (`↑`/`↓`), or remove (`×`) operation cards — every mutation validates transactionally against the live structure.
+6. Click **Save Structure As...** to export the clean home-cell structure to a new file (CIF, EXTXYZ, XYZ, POSCAR).
+7. Click **Apply** / **OK** to keep edits, or **Cancel** to roll back unconditionally to the pre-open session.

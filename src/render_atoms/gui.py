@@ -589,7 +589,7 @@ def _apply_qt_theme_palette(theme_name: str) -> None:
 class _VtkRenderWorker(QObject):
     """Runs VTK offscreen rendering on a dedicated thread with 1-slot coalescing."""
 
-    frameReady = Signal(int, object, str, int, int)
+    frameReady = Signal(int, object, str, int, int, object, object)
     frameFailed = Signal(int, str)
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
@@ -611,6 +611,9 @@ class _VtkRenderWorker(QObject):
         reflect_lights: bool,
         show_lights: bool,
         show_axes: bool = True,
+        picked_home_indices: tuple[int, ...] = (),
+        pick_tether: Optional[tuple[tuple[float, float, float], tuple[float, float, float]]] = None,
+        show_diff: bool = True,
     ) -> None:
         with self._cond:
             if self._stop:
@@ -633,6 +636,9 @@ class _VtkRenderWorker(QObject):
                 reflect_lights,
                 show_lights,
                 show_axes,
+                tuple(picked_home_indices),
+                pick_tether,
+                bool(show_diff),
             )
             self._cond.notify()
 
@@ -668,6 +674,9 @@ class _VtkRenderWorker(QObject):
                     reflect_lights,
                     show_lights,
                     show_axes,
+                    picked_home_indices,
+                    pick_tether,
+                    show_diff,
                 ) = req
                 try:
                     if renderer is None:
@@ -682,7 +691,12 @@ class _VtkRenderWorker(QObject):
                         reflect_lights=reflect_lights,
                         show_lights=show_lights,
                         show_axes=show_axes,
+                        picked_home_indices=picked_home_indices,
+                        pick_tether=pick_tether,
+                        show_diff=show_diff,
                     )
+                    edit_hud = renderer.last_edit_hud
+                    pick_snapshot = renderer.last_pick_snapshot
                 except Exception as exc:
                     with self._cond:
                         stopped = self._stop
@@ -693,7 +707,9 @@ class _VtkRenderWorker(QObject):
                 with self._cond:
                     stopped = self._stop
                 if not stopped:
-                    self.frameReady.emit(req_id, qimg, info, total_frames, clamped_idx)
+                    self.frameReady.emit(
+                        req_id, qimg, info, total_frames, clamped_idx, edit_hud, pick_snapshot
+                    )
         finally:
             if renderer is not None:
                 renderer.close()
@@ -886,6 +902,11 @@ class RenderController(QObject):
     recipeStepsChanged = Signal()
     isParsingRecipeChanged = Signal()
     recipeParseCompleted = Signal("QVariantMap")
+    structureOpsChanged = Signal()
+    pickedAtomsChanged = Signal()
+    showDiffChanged = Signal()
+    pickModeChanged = Signal()
+    editHudChanged = Signal()
 
     def __init__(
         self,
@@ -931,6 +952,16 @@ class RenderController(QObject):
             self._vtk_worker.frameFailed.connect(self._on_vtk_frame_failed)
         self._custom_lights: list[rm.LightConfig] = []
         self._selections: list[rm.SelectionRule] = []
+        self._structure_ops: list[rm.StructureOp] = []
+        self._picked_home_indices: list[int] = []
+        self._pick_tether: Optional[tuple[tuple[float, float, float], tuple[float, float, float]]] = None
+        self._last_pick_info: Optional[dict[str, Any]] = None
+        self._last_pick_snapshot: dict[str, Any] = {}
+        self._show_diff: bool = True
+        self._pick_mode: bool = False
+        self._edit_hud_text: str = ""
+        self._edit_clash_count: int = 0
+        self._builtin_molecules_cache: Optional[list[str]] = None
         self._sel_ctx_key: Optional[tuple[Any, ...]] = None
         self._sel_ctx: Any = None
         self._cell_cache_key: Optional[tuple[Any, ...]] = None
@@ -951,7 +982,7 @@ class RenderController(QObject):
         if initial_recipe_base_config is not None and self._recipe_steps:
             self._recipe_base_cfg: Optional[dict[str, Any]] = dict(initial_recipe_base_config)
         elif self._recipe_steps and initial_config is not None:
-            self._recipe_base_cfg = initial_config.model_dump()
+            self._recipe_base_cfg = initial_config.to_serializable_dict()
         else:
             self._recipe_base_cfg = None
         self._is_parsing_recipe: bool = False
@@ -1248,6 +1279,14 @@ class RenderController(QObject):
         frame_spec = self._frame_spec.strip()
         repeat = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
         repeat_opt = None if repeat == (1, 1, 1) else repeat
+        ops_key = tuple(
+            (
+                op.op, op.query, op.element, op.molecule, op.molecule_source,
+                op.position, op.coord_mode, op.rotation_deg, op.wrap,
+            )
+            for op in self._structure_ops
+            if op.enabled
+        )
         key = (
             str(path),
             mtime,
@@ -1256,6 +1295,7 @@ class RenderController(QObject):
             repeat_opt,
             round(float(self._bond_scale), 4),
             str(self._boundary),
+            ops_key,
         )
         if key == self._sel_ctx_key and self._sel_ctx is not None:
             return self._sel_ctx
@@ -1269,9 +1309,17 @@ class RenderController(QObject):
         if not atoms_list:
             return None
         idx = max(0, min(int(self._current_frame), len(atoms_list) - 1))
+        base_at = atoms_list[idx].copy()
+        if repeat_opt is not None and any(base_at.pbc):
+            base_at = base_at.repeat(repeat_opt)
+        if ops_key and len(atoms_list) == 1:
+            from render_atoms.structure_edit import apply_structure_ops
+
+            enabled_ops = [op for op in self._structure_ops if op.enabled]
+            base_at = apply_structure_ops(base_at, enabled_ops, bond_scale=float(self._bond_scale))["atoms"]
         rf = rm._extract_frame_raw(
-            atoms_list[idx],
-            repeat=repeat_opt,
+            base_at,
+            repeat=None,
             bond_scale=float(self._bond_scale),
             boundary_mode=self._boundary,
         )
@@ -1315,12 +1363,38 @@ class RenderController(QObject):
         self._sel_ctx = ctx
         return ctx
 
+    def _clear_edit_hud_internal(self, emit: bool = True) -> None:
+        had_hud = self._edit_hud_text != "" or self._edit_clash_count != 0
+        self._edit_hud_text = ""
+        self._edit_clash_count = 0
+        if emit and had_hud:
+            self.editHudChanged.emit()
+
+    def _clear_picks_internal(self, emit: bool = True, invalidate_snapshot: bool = True) -> None:
+        had_picks = bool(self._picked_home_indices) or self._pick_tether is not None or self._last_pick_info is not None
+        self._picked_home_indices = []
+        self._pick_tether = None
+        self._last_pick_info = None
+        if invalidate_snapshot:
+            self._last_pick_snapshot = {}
+        if emit and had_picks:
+            self.pickedAtomsChanged.emit()
+
     def _set_attr(self, attr: str, value: Any, signal: Signal, update_cli: bool = True, live: bool = True) -> None:
         if getattr(self, attr) == value:
             return
         setattr(self, attr, value)
         if attr in ("_rx", "_ry", "_rz"):
             self._sync_rot_mat()
+        elif attr in ("_input_file", "_repeat_x", "_repeat_y", "_repeat_z", "_frame_spec"):
+            self._clear_picks_internal(emit=True, invalidate_snapshot=True)
+            self._clear_edit_hud_internal(emit=True)
+            self._sel_ctx_key = None
+        elif attr in ("_boundary", "_bond_scale"):
+            self._pick_tether = None
+            self._last_pick_snapshot = {}
+            self._sel_ctx_key = None
+            self.pickedAtomsChanged.emit()
         signal.emit()
         if update_cli:
             self._set_active_preset("")
@@ -1368,6 +1442,7 @@ class RenderController(QObject):
                 self._set_playing(False)
                 return
         self._current_frame = next_idx
+        self._clear_picks_internal(emit=True, invalidate_snapshot=True)
         self.currentFrameChanged.emit()
         self._request_live_preview(interactive=True)
 
@@ -1409,6 +1484,9 @@ class RenderController(QObject):
             reflect_lights=self._reflect_lights,
             show_lights=self._show_lights,
             show_axes=self._show_axes,
+            picked_home_indices=tuple(self._picked_home_indices),
+            pick_tether=self._pick_tether,
+            show_diff=self._show_diff,
         )
         self._settle_timer.stop()
         return req_id
@@ -1416,7 +1494,7 @@ class RenderController(QObject):
     def _render_live_preview(self) -> None:
         self._request_live_preview(interactive=False)
 
-    @Slot(int, object, str, int, int)
+    @Slot(int, object, str, int, int, object, object)
     def _on_vtk_frame_ready(
         self,
         req_id: int,
@@ -1424,6 +1502,8 @@ class RenderController(QObject):
         info: str,
         total_frames: int,
         clamped_idx: int,
+        edit_hud: object,
+        pick_snapshot: object,
     ) -> None:
         self._last_completed_req_id = max(self._last_completed_req_id, req_id)
         if req_id < self._last_applied_req_id or self._image_provider is None:
@@ -1437,6 +1517,20 @@ class RenderController(QObject):
             self.currentFrameChanged.emit()
         if total_frames <= 1 and self._is_playing:
             self._set_playing(False)
+        if isinstance(pick_snapshot, dict):
+            self._last_pick_snapshot = pick_snapshot
+        if isinstance(edit_hud, dict):
+            if edit_hud.get("active"):
+                cc = int(edit_hud.get("clash_count", 0))
+                ds = str(edit_hud.get("delta_summary") or "")
+                hud_txt = f"{ds} · {cc} clash{'es' if cc != 1 else ''}"
+            else:
+                cc = 0
+                hud_txt = ""
+            if hud_txt != self._edit_hud_text or cc != self._edit_clash_count:
+                self._edit_hud_text = hud_txt
+                self._edit_clash_count = cc
+                self.editHudChanged.emit()
         self._image_provider.set_image(qimg)
         self._live_rev += 1
         self._live_preview_source = f"image://vtk/live?rev={self._live_rev}"
@@ -1545,6 +1639,16 @@ class RenderController(QObject):
         self.logTextChanged.emit()
 
     def _apply_config_values(self, cfg: rm.RenderConfig, emit: bool = True) -> None:
+        old_struct_key = (
+            getattr(self, "_input_file", ""),
+            (getattr(self, "_repeat_x", 1), getattr(self, "_repeat_y", 1), getattr(self, "_repeat_z", 1)),
+            getattr(self, "_frame_spec", ""),
+            tuple(op.model_dump(mode="json") for op in getattr(self, "_structure_ops", [])),
+        ) if emit else None
+        old_bnd_key = (
+            getattr(self, "_boundary", "vesta"),
+            round(float(getattr(self, "_bond_scale", 1.20)), 4),
+        ) if emit else None
         rep = cfg.repeat if cfg.repeat is not None else (1, 1, 1)
         rot = cfg.effective_rotation()
         self._input_file = str(cfg.input_file)
@@ -1608,8 +1712,27 @@ class RenderController(QObject):
         self._top_pos = _fmt_vec3(cfg.top_pos)
         self._custom_lights = list(cfg.lights)
         self._selections = list(cfg.selections)
+        self._structure_ops = list(cfg.structure_ops)
         self._blender_exe = cfg.blender
         self._ffmpeg_exe = cfg.ffmpeg
+
+        if emit and old_struct_key is not None:
+            new_struct_key = (
+                self._input_file,
+                (self._repeat_x, self._repeat_y, self._repeat_z),
+                self._frame_spec,
+                tuple(op.model_dump(mode="json") for op in self._structure_ops),
+            )
+            new_bnd_key = (self._boundary, round(float(self._bond_scale), 4))
+            if new_struct_key != old_struct_key:
+                self._clear_picks_internal(emit=True, invalidate_snapshot=True)
+                self._clear_edit_hud_internal(emit=True)
+                self._sel_ctx_key = None
+            elif old_bnd_key is not None and new_bnd_key != old_bnd_key:
+                self._pick_tether = None
+                self._last_pick_snapshot = {}
+                self._sel_ctx_key = None
+                self.pickedAtomsChanged.emit()
 
         theme_changed = False
         if cfg.ui_theme is not None:
@@ -1680,6 +1803,7 @@ class RenderController(QObject):
                 self.rimPosChanged,
                 self.topPosChanged,
                 self.selectionsChanged,
+                self.structureOpsChanged,
             ):
                 sig.emit()
             if theme_changed:
@@ -1722,6 +1846,7 @@ class RenderController(QObject):
             "representation": self._representation,
             "atom_color": atom_color_dict,
             "selections": [r.model_dump() for r in self._selections],
+            "structure_ops": [op.model_dump(mode="json") for op in self._structure_ops],
             "bg_color": self._bg_color.strip(),
             "rotate": (0.0, 0.0, 0.0),
             "rx": float(self._rx),
@@ -1810,6 +1935,12 @@ class RenderController(QObject):
             for rule in self._selections:
                 if rule.enabled:
                     parts.extend(["--select", format_cli_select_spec(rule.model_dump())])
+        if self._structure_ops:
+            from render_atoms.structure_edit import format_cli_edit_spec
+
+            for op in self._structure_ops:
+                if op.enabled:
+                    parts.extend(["--edit", format_cli_edit_spec(op)])
         if self._projection != d.projection:
             parts.extend(["--projection", self._projection])
         if abs(self._zoom - float(d.zoom)) > 1e-4:
@@ -2176,6 +2307,7 @@ class RenderController(QObject):
         clamped = max(0, min(int(index), self._frame_count - 1))
         if clamped != self._current_frame:
             self._current_frame = clamped
+            self._clear_picks_internal(emit=True, invalidate_snapshot=True)
             self.currentFrameChanged.emit()
         if self._preview_mode == "live" and VTK_AVAILABLE:
             self._request_live_preview(interactive=True)
@@ -2312,6 +2444,15 @@ class RenderController(QObject):
         self._set_error("")
         if any(s in changed_signals for s in ("rxChanged", "ryChanged", "rzChanged")):
             self._sync_rot_mat()
+        if any(s in changed_signals for s in ("inputFileChanged", "repeatXChanged", "repeatYChanged", "repeatZChanged", "frameSpecChanged")):
+            self._clear_picks_internal(emit=True, invalidate_snapshot=True)
+            self._clear_edit_hud_internal(emit=True)
+            self._sel_ctx_key = None
+        elif any(s in changed_signals for s in ("boundaryChanged", "bondScaleChanged")):
+            self._pick_tether = None
+            self._last_pick_snapshot = {}
+            self._sel_ctx_key = None
+            self.pickedAtomsChanged.emit()
         if "uiThemeChanged" in changed_signals:
             _apply_qt_theme_palette(self._ui_theme)
             _save_user_gui_config({"ui_theme": self._ui_theme})
@@ -2574,19 +2715,31 @@ class RenderController(QObject):
                 base_dict = dict(base_override)
                 base_dict["input_file"] = self._input_file
                 base_cfg = rm.RenderConfig.model_validate(base_dict)
-                self._recipe_base_cfg = base_cfg.model_dump()
+                candidate_base = base_cfg.to_serializable_dict()
             elif self._recipe_base_cfg is not None:
                 base_dict = dict(self._recipe_base_cfg)
                 base_dict["input_file"] = self._input_file
                 base_cfg = rm.RenderConfig.model_validate(base_dict)
+                candidate_base = base_cfg.to_serializable_dict()
             else:
                 base_cfg = self.build_config()
-                self._recipe_base_cfg = base_cfg.model_dump()
+                candidate_base = base_cfg.to_serializable_dict()
 
             cell = self._get_current_cell()
             new_cfg = evaluate_recipe(base_cfg, cleaned_steps, cell=cell)
             new_cfg = new_cfg.model_copy(update={"input_file": self._input_file})
 
+            enabled_ops = [op for op in new_cfg.structure_ops if op.enabled]
+            if enabled_ops:
+                self._dry_run_structure_ops(
+                    new_cfg.input_file,
+                    new_cfg.frame,
+                    new_cfg.repeat,
+                    enabled_ops,
+                    float(new_cfg.bond_scale),
+                )
+
+            self._recipe_base_cfg = candidate_base
             self._recipe_steps = cleaned_steps
             self.recipeStepsChanged.emit()
             self._apply_config_values(new_cfg, emit=True)
@@ -2605,7 +2758,7 @@ class RenderController(QObject):
         return {
             "steps": [dict(s) for s in self._recipe_steps],
             "base_cfg": dict(self._recipe_base_cfg) if self._recipe_base_cfg is not None else None,
-            "live_cfg": self.build_config().model_dump(),
+            "live_cfg": self.build_config().to_serializable_dict(),
         }
 
     @Slot("QVariantMap")
@@ -2629,7 +2782,292 @@ class RenderController(QObject):
     @Slot()
     def resetRecipeBase(self) -> None:
         """Snapshot the current live config as the recipe tape's base."""
-        self._recipe_base_cfg = self.build_config().model_dump()
+        self._recipe_base_cfg = self.build_config().to_serializable_dict()
+
+    # ---- Structure Editor & Viewport Picking ----
+
+    @staticmethod
+    def _strip_ui_op_keys(raw: Any) -> dict[str, Any]:
+        if hasattr(raw, "model_dump"):
+            d = raw.model_dump()
+        elif isinstance(raw, dict):
+            d = dict(raw)
+        else:
+            raise ValueError(f"StructureOp must be an object, got {type(raw).__name__}.")
+        d.pop("summary", None)
+        return d
+
+    @staticmethod
+    def _op_to_ui_dict(op: rm.StructureOp) -> dict[str, Any]:
+        from render_atoms.structure_edit import format_op_summary
+
+        d = op.model_dump(mode="json")
+        d["summary"] = format_op_summary(op)
+        return d
+
+    @staticmethod
+    def _dry_run_structure_ops(
+        input_file: str,
+        frame_spec: Optional[str],
+        repeat: Optional[tuple[int, int, int]],
+        enabled_ops: list[Any],
+        bond_scale: float,
+    ) -> dict[str, Any]:
+        from ase.io import read as ase_read
+        from render_atoms.structure_edit import apply_structure_ops
+
+        path = Path(str(input_file)).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Structure file not found: {path}")
+        f_idx = rm._parse_frame_index(frame_spec or None)
+        loaded = ase_read(str(path), index=f_idx)
+        atoms_list = loaded if isinstance(loaded, list) else [loaded]
+        if not atoms_list:
+            raise ValueError(f"No structures found in {path} for frame={frame_spec!r}.")
+        if len(atoms_list) > 1:
+            raise ValueError(
+                "Structure editing currently supports single-frame structures "
+                "(pass --frame N to select one frame)."
+            )
+        base_at = atoms_list[0].copy()
+        if repeat is not None and any(base_at.pbc):
+            base_at = base_at.repeat(repeat)
+        return apply_structure_ops(base_at, enabled_ops, bond_scale=bond_scale)
+
+    @Slot(float, float, float, float, bool, result="QVariantMap")
+    def pickAtomAt(self, x: float, y: float, img_w: float, img_h: float, multi: bool) -> dict[str, Any]:
+        """Analytically ray-pick an atom in the offscreen VTK viewport."""
+        snap = self._last_pick_snapshot
+        if not VTK_AVAILABLE or not snap or img_w <= 0.0 or img_h <= 0.0:
+            return {"hit": False}
+        ren_w = float(snap.get("ren_w", 0))
+        ren_h = float(snap.get("ren_h", 0))
+        if ren_w <= 0.0 or ren_h <= 0.0:
+            return {"hit": False}
+
+        # Account for Qt Image.PreserveAspectFit letterboxing
+        scale = min(float(img_w) / ren_w, float(img_h) / ren_h)
+        drawn_w = ren_w * scale
+        drawn_h = ren_h * scale
+        off_x = 0.5 * (float(img_w) - drawn_w)
+        off_y = 0.5 * (float(img_h) - drawn_h)
+        nx = (float(x) - off_x) / drawn_w
+        ny = (float(y) - off_y) / drawn_h
+
+        from render_atoms.vtk_preview import pick_atom_at_normalized_pos
+
+        res = pick_atom_at_normalized_pos(nx, ny, snap)
+        if not res.get("hit"):
+            if not multi:
+                self._clear_picks_internal(emit=True, invalidate_snapshot=False)
+                if self._preview_mode == "live" and VTK_AVAILABLE:
+                    self._request_live_preview(interactive=False)
+            return {"hit": False}
+
+        hi = int(res["home_index"])
+        is_bnd = bool(res["is_boundary_copy"])
+        tether = (
+            (tuple(float(c) for c in res["pos_visual"]), tuple(float(c) for c in res["pos_home_visual"]))
+            if is_bnd
+            else None
+        )
+        if multi:
+            cur = set(self._picked_home_indices)
+            if hi in cur:
+                cur.discard(hi)
+                self._picked_home_indices = sorted(cur)
+                self._pick_tether = None
+                self._last_pick_info = None
+            else:
+                cur.add(hi)
+                self._picked_home_indices = sorted(cur)
+                self._pick_tether = tether
+                self._last_pick_info = dict(res)
+        else:
+            self._picked_home_indices = [hi]
+            self._pick_tether = tether
+            self._last_pick_info = dict(res)
+
+        self.pickedAtomsChanged.emit()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+        return res
+
+    @Slot(str, result="QVariantMap")
+    def selectAtomsByQuery(self, query: str) -> dict[str, Any]:
+        """Select home-cell atoms matching a selections.py query (parity with apply_structure_ops)."""
+        q = str(query or "").strip()
+        if not q:
+            return {"ok": False, "count": 0, "query": "", "error": "Enter a selection query first."}
+        try:
+            from ase.io import read as ase_read
+            from render_atoms.selections import evaluate_selection, validate_query
+            from render_atoms.structure_edit import apply_structure_ops, build_home_selection_context
+
+            q_valid = validate_query(q)
+            path = Path(self._input_file).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Structure file not found: {path}")
+            f_idx = rm._parse_frame_index(self._frame_spec.strip() or None)
+            loaded = ase_read(str(path), index=f_idx)
+            atoms_list = loaded if isinstance(loaded, list) else [loaded]
+            if not atoms_list:
+                raise ValueError(f"No structures found in {path}.")
+            if len(atoms_list) > 1:
+                idx = max(0, min(int(self._current_frame), len(atoms_list) - 1))
+                base_at = atoms_list[idx].copy()
+            else:
+                base_at = atoms_list[0].copy()
+                rep = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
+                if rep != (1, 1, 1) and any(base_at.pbc):
+                    base_at = base_at.repeat(rep)
+                enabled_ops = [op for op in self._structure_ops if op.enabled]
+                if enabled_ops:
+                    base_at = apply_structure_ops(base_at, enabled_ops, bond_scale=float(self._bond_scale))["atoms"]
+            ctx = build_home_selection_context(base_at, bond_scale=float(self._bond_scale))
+            matched = sorted(int(i) for i in evaluate_selection(q_valid, ctx))
+            self._picked_home_indices = matched
+            self._pick_tether = None
+            self._last_pick_info = None
+            self.pickedAtomsChanged.emit()
+            if self._preview_mode == "live" and VTK_AVAILABLE:
+                self._request_live_preview(interactive=False)
+            return {"ok": True, "count": len(matched), "query": q_valid, "error": ""}
+        except Exception as exc:
+            return {"ok": False, "count": 0, "query": "", "error": str(exc)}
+
+    @Slot()
+    def clearPickedAtoms(self) -> None:
+        self._clear_picks_internal(emit=True, invalidate_snapshot=False)
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+
+    @Slot("QVariantMap", result="QVariantMap")
+    def validateStructureOp(self, op_dict: dict[str, Any]) -> dict[str, Any]:
+        try:
+            cleaned = self._strip_ui_op_keys(op_dict)
+            op = rm.StructureOp.model_validate(cleaned)
+            ui = self._op_to_ui_dict(op)
+            return {"ok": True, "op": ui, "summary": ui["summary"], "error": ""}
+        except Exception as exc:
+            return {"ok": False, "op": None, "summary": "", "error": str(exc)}
+
+    @Slot(list, result=bool)
+    def applyStructureOps(self, ops: list[Any]) -> bool:
+        """Validate, dry-run on current single-frame structure, and commit structure ops."""
+        try:
+            validated = [rm.StructureOp.model_validate(self._strip_ui_op_keys(raw)) for raw in (ops or [])]
+            enabled_ops = [op for op in validated if op.enabled]
+            if enabled_ops:
+                rep = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
+                repeat_opt = None if rep == (1, 1, 1) else rep
+                self._dry_run_structure_ops(
+                    self._input_file,
+                    self._frame_spec.strip() or None,
+                    repeat_opt,
+                    enabled_ops,
+                    float(self._bond_scale),
+                )
+        except Exception as exc:
+            self._set_error(str(exc))
+            return False
+
+        self._structure_ops = validated
+        self._clear_picks_internal(emit=True, invalidate_snapshot=True)
+        self._clear_edit_hud_internal(emit=True)
+        self._sel_ctx_key = None
+        self.structureOpsChanged.emit()
+        self._set_active_preset("")
+        self._refresh_cli_command()
+        self._set_error("")
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+        return True
+
+    @Slot(result="QVariantMap")
+    def snapshotEditSession(self) -> dict[str, Any]:
+        return {
+            "ops": [op.model_dump(mode="json") for op in self._structure_ops],
+            "picked": list(self._picked_home_indices),
+            "pick_tether": (
+                [[float(c) for c in pt] for pt in self._pick_tether]
+                if self._pick_tether is not None
+                else None
+            ),
+            "last_pick_info": dict(self._last_pick_info) if self._last_pick_info is not None else None,
+            "show_diff": bool(self._show_diff),
+            "pick_mode": bool(self._pick_mode),
+        }
+
+    @Slot("QVariantMap")
+    def restoreEditSession(self, snap: dict[str, Any]) -> None:
+        if not isinstance(snap, dict):
+            return
+        raw_ops = snap.get("ops") or []
+        self._structure_ops = [
+            rm.StructureOp.model_validate(self._strip_ui_op_keys(r))
+            for r in raw_ops
+        ]
+        self._picked_home_indices = [int(i) for i in (snap.get("picked") or [])]
+        raw_tether = snap.get("pick_tether")
+        if (
+            isinstance(raw_tether, (list, tuple))
+            and len(raw_tether) == 2
+            and len(raw_tether[0]) == 3
+            and len(raw_tether[1]) == 3
+        ):
+            self._pick_tether = (
+                (float(raw_tether[0][0]), float(raw_tether[0][1]), float(raw_tether[0][2])),
+                (float(raw_tether[1][0]), float(raw_tether[1][1]), float(raw_tether[1][2])),
+            )
+        else:
+            self._pick_tether = None
+        raw_info = snap.get("last_pick_info")
+        self._last_pick_info = dict(raw_info) if isinstance(raw_info, dict) else None
+        self._show_diff = bool(snap.get("show_diff", True))
+        self._pick_mode = bool(snap.get("pick_mode", False))
+        self._last_pick_snapshot = {}
+        self._clear_edit_hud_internal(emit=True)
+        self._sel_ctx_key = None
+        self.structureOpsChanged.emit()
+        self.pickedAtomsChanged.emit()
+        self.showDiffChanged.emit()
+        self.pickModeChanged.emit()
+        self._refresh_cli_command()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+
+    @Slot(str, result="QVariantMap")
+    def saveEditedStructure(self, path_or_url: str) -> dict[str, Any]:
+        path_str = self.urlToPath(path_or_url)
+        if not path_str:
+            return {
+                "ok": False, "path": "", "n_atoms": 0, "formula": "",
+                "delta_summary": "", "clash_count": 0, "warning": "",
+                "error": "No output file selected.",
+            }
+        try:
+            from render_atoms.structure_edit import save_edited_structure
+
+            rep = (int(self._repeat_x), int(self._repeat_y), int(self._repeat_z))
+            repeat_opt = None if rep == (1, 1, 1) else rep
+            res = save_edited_structure(
+                Path(self._input_file),
+                Path(path_str),
+                self._structure_ops,
+                repeat=repeat_opt,
+                frame_spec=self._frame_spec.strip() or None,
+                bond_scale=float(self._bond_scale),
+            )
+            self._set_error("")
+            return {"ok": True, **res, "error": ""}
+        except Exception as exc:
+            self._set_error(str(exc))
+            return {
+                "ok": False, "path": "", "n_atoms": 0, "formula": "",
+                "delta_summary": "", "clash_count": 0, "warning": "",
+                "error": str(exc),
+            }
 
     @Slot(str, result="QVariantMap")
     def parseRecipeFile(self, path_or_url: str) -> dict[str, Any]:
@@ -2755,8 +3193,13 @@ class RenderController(QObject):
     @Slot()
     def resetDefaults(self) -> None:
         keep_input = self._input_file
+        self._show_diff = True
+        self._pick_mode = False
+        self._clear_picks_internal(emit=True, invalidate_snapshot=True)
         self._apply_config_values(self._defaults, emit=True)
         self._set_attr("_input_file", keep_input, self.inputFileChanged)
+        self.showDiffChanged.emit()
+        self.pickModeChanged.emit()
         self._set_active_preset("screen")
         self._set_error("")
         self._set_status("Reset options to defaults")
@@ -2868,6 +3311,82 @@ class RenderController(QObject):
             self._set_status("Render failed")
 
     # ---- Qt Properties ----
+
+    @Property("QVariantList", notify=structureOpsChanged)
+    def structureOpsModel(self) -> list[dict[str, Any]]:
+        return [self._op_to_ui_dict(op) for op in self._structure_ops]
+
+    @Property(int, notify=structureOpsChanged)
+    def structureOpCount(self) -> int:
+        return sum(1 for op in self._structure_ops if op.enabled)
+
+    @Property("QVariantList", notify=pickedAtomsChanged)
+    def pickedHomeIndices(self) -> list[int]:
+        return list(self._picked_home_indices)
+
+    @Property(int, notify=pickedAtomsChanged)
+    def pickedAtomCount(self) -> int:
+        return len(self._picked_home_indices)
+
+    @Property(str, notify=pickedAtomsChanged)
+    def pickedIndexQuery(self) -> str:
+        if not self._picked_home_indices:
+            return ""
+        return "index " + ",".join(str(i + 1) for i in sorted(self._picked_home_indices))
+
+    @Property(str, notify=pickedAtomsChanged)
+    def pickedSummaryText(self) -> str:
+        n = len(self._picked_home_indices)
+        if n == 0:
+            return ""
+        base = f"{n} selected ({self.pickedIndexQuery})"
+        info = self._last_pick_info
+        if isinstance(info, dict) and info.get("hit"):
+            sym = str(info.get("symbol", ""))
+            hi = int(info.get("home_index", 0))
+            pr = info.get("pos_raw") or [0.0, 0.0, 0.0]
+            base += f" · last: {sym} #{hi + 1} ({float(pr[0]):.2f}, {float(pr[1]):.2f}, {float(pr[2]):.2f} Å)"
+        return base
+
+    def _set_show_diff(self, value: bool) -> None:
+        v = bool(value)
+        if v == self._show_diff:
+            return
+        self._show_diff = v
+        self.showDiffChanged.emit()
+        if self._preview_mode == "live" and VTK_AVAILABLE:
+            self._request_live_preview(interactive=False)
+
+    showDiff = Property(bool, lambda self: self._show_diff, _set_show_diff, notify=showDiffChanged)
+
+    def _set_pick_mode(self, value: bool) -> None:
+        v = bool(value)
+        if v == self._pick_mode:
+            return
+        self._pick_mode = v
+        self.pickModeChanged.emit()
+
+    pickMode = Property(bool, lambda self: self._pick_mode, _set_pick_mode, notify=pickModeChanged)
+
+    @Property(str, notify=editHudChanged)
+    def editHudText(self) -> str:
+        return self._edit_hud_text
+
+    @Property(int, notify=editHudChanged)
+    def editClashCount(self) -> int:
+        return self._edit_clash_count
+
+    @Property("QStringList", constant=True)
+    def builtinMolecules(self) -> list[str]:
+        if self._builtin_molecules_cache is None:
+            from render_atoms.structure_edit import list_builtin_molecules
+
+            self._builtin_molecules_cache = list_builtin_molecules()
+        return list(self._builtin_molecules_cache)
+
+    @Property(bool, notify=frameCountChanged)
+    def isMultiFrame(self) -> bool:
+        return self._frame_count > 1
 
     inputFile = Property(str, lambda self: self._input_file, lambda self, v: self._set_attr("_input_file", v, self.inputFileChanged), notify=inputFileChanged)
     outputFile = Property(str, lambda self: self._output_file, lambda self, v: self._set_attr("_output_file", v, self.outputFileChanged, live=False), notify=outputFileChanged)

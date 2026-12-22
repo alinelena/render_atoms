@@ -57,6 +57,8 @@ ALLOWED_CONVENIENCE_KEYS: frozenset[str] = frozenset({
     "orientation",
     "selections_append",
     "selections_clear",
+    "structure_ops_append",
+    "structure_ops_clear",
 })
 
 ALLOWED_PATCH_KEYS: frozenset[str] = ALLOWED_RENDER_CONFIG_KEYS | ALLOWED_CONVENIENCE_KEYS
@@ -146,6 +148,25 @@ def validate_recipe_patch(patch: Any) -> dict[str, Any]:
             raise ValueError("Patch field 'selections_append' must be a list of rule dicts.")
         cleaned["selections_append"] = [_validate_selection_rule(r) for r in raw_sels]
 
+    if "structure_ops_clear" in patch and patch["structure_ops_clear"] is not None:
+        if not isinstance(patch["structure_ops_clear"], bool):
+            raise ValueError("Patch field 'structure_ops_clear' must be a boolean.")
+        cleaned["structure_ops_clear"] = patch["structure_ops_clear"]
+
+    if "structure_ops_append" in patch and patch["structure_ops_append"] is not None:
+        raw_ops = patch["structure_ops_append"]
+        if not isinstance(raw_ops, list):
+            raise ValueError("Patch field 'structure_ops_append' must be a list of StructureOp dicts.")
+        validated_ops: list[dict[str, Any]] = []
+        for raw_op in raw_ops:
+            if not isinstance(raw_op, dict):
+                raise ValueError(
+                    f"structure_ops_append entries must be dicts, got {type(raw_op).__name__}."
+                )
+            op_obj = core.StructureOp.model_validate(raw_op)
+            validated_ops.append(op_obj.model_dump(mode="json", exclude_none=True))
+        cleaned["structure_ops_append"] = validated_ops
+
     # RenderConfig keys
     for key, val in patch.items():
         if key in ALLOWED_CONVENIENCE_KEYS:
@@ -175,8 +196,12 @@ def validate_recipe_patch(patch: Any) -> dict[str, Any]:
 
 
 def _split_instruction_clauses(instruction: str) -> list[str]:
-    """Split a multi-clause instruction on ';', ',', and 'and then'."""
-    parts = re.split(r"\s*(?:;|,|\band\s+then\b)\s*", instruction.strip(), flags=re.IGNORECASE)
+    """Split a multi-clause instruction on ';', ',', and 'and then' without breaking numbers/coords."""
+    parts = re.split(
+        r"\s*(?:;|\band\s+then\b|(?<![\d.])\s*,|,(?!\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?!(?:\d|\.\d|/\d|[eE][+-]?\d|\s*(?:samples?|spp)\b|[kpKP]\b|\s*[x×]\s*\d))))\s*",
+        instruction.strip(),
+        flags=re.IGNORECASE,
+    )
     return [p.strip() for p in parts if p.strip()]
 
 
@@ -334,8 +359,80 @@ def _parse_local_recipe_clause(
         return ({"material": core._resolve_material_preset(m.group(1))}, base_translate)
 
     # 11. Clear selections
-    if re.fullmatch(r"(?:clear|remove|reset)\s+(?:all\s+)?selections?(?:\s+rules?)?", low_clean):
+    if re.fullmatch(r"(?:clear|remove|reset|delete)\s+(?:all\s+)?selections?(?:\s+rules?)?", low_clean):
         return ({"selections_clear": True}, base_translate)
+
+    # 11b. Structure editing ops (preserve original case for species/paths)
+    text_clean = re.sub(r"[.!]+$", "", text).strip()
+
+    if re.fullmatch(r"(?:clear|reset|remove|delete)\s+(?:all\s+)?(?:structure\s+)?(?:edits?|ops?)", low_clean):
+        return ({"structure_ops_clear": True}, base_translate)
+
+    _skip_delete_endings = (
+        "unit cell", "cell", "shadows", "shadow",
+        "selections", "selection rules", "structure edits", "structure ops",
+    )
+    if not low_clean.endswith(_skip_delete_endings) and not any(
+        tok in low_clean for tok in ("polyhedr", "octahedr", "tetrahedr")
+    ):
+        m = re.fullmatch(r"(?:delete|remove)\s+(?:atoms?\s+(?!\d))?(.+)", text_clean, re.IGNORECASE)
+        if m:
+            q_str = m.group(1).strip()
+            return ({"structure_ops_append": [{"op": "delete", "query": q_str}]}, base_translate)
+
+    m = re.fullmatch(
+        r"(?:substitute|replace|transform|transmute)\s+(.+?)\s+(?:with|to|into|->)\s+([A-Za-z]{1,2})",
+        text_clean,
+        re.IGNORECASE,
+    )
+    if m:
+        from render_atoms.structure_edit import validate_element_symbol
+
+        q_str = m.group(1).strip()
+        el_norm = validate_element_symbol(m.group(2).strip())
+        return (
+            {"structure_ops_append": [{"op": "substitute", "query": q_str, "element": el_norm}]},
+            base_translate,
+        )
+
+    _fnum = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+    m = re.fullmatch(
+        rf"add\s+(?:(atom|molecule|mol)\s+)?([A-Za-z0-9._/\-]+)(\s+(?:atom|molecule|mol))?\s+at\s+"
+        rf"({_fnum})\s*,?\s*({_fnum})\s*,?\s*({_fnum})"
+        rf"(?:\s+(frac|fractional|cart|cartesian))?",
+        text_clean,
+        re.IGNORECASE,
+    )
+    if m:
+        explicit_kind = (m.group(1) or "").lower()
+        token = m.group(2)
+        trailing_kind = (m.group(3) or "").strip().lower()
+        pos = [float(m.group(4)), float(m.group(5)), float(m.group(6))]
+        mode_raw = (m.group(7) or "").lower()
+        coord_mode = "fractional" if mode_raw.startswith("frac") else "cartesian"
+
+        if explicit_kind == "atom" or trailing_kind == "atom":
+            is_atom = True
+        elif explicit_kind in ("molecule", "mol") or trailing_kind in ("molecule", "mol"):
+            is_atom = False
+        else:
+            from ase.data import atomic_numbers
+
+            # Exact-case check: Co -> atom, CO/NO/HF/CS/H2O -> molecule
+            is_atom = token in atomic_numbers and int(atomic_numbers[token]) > 0
+
+        if is_atom:
+            from render_atoms.structure_edit import validate_element_symbol
+
+            el_norm = validate_element_symbol(token)
+            return (
+                {"structure_ops_append": [{"op": "add_atom", "element": el_norm, "position": pos, "coord_mode": coord_mode}]},
+                base_translate,
+            )
+        return (
+            {"structure_ops_append": [{"op": "add_molecule", "molecule": token, "position": pos, "coord_mode": coord_mode}]},
+            base_translate,
+        )
 
     # 12. Fallback to local selection NL parser -> selections_append
     from render_atoms.selections import _parse_local_nl
@@ -366,6 +463,13 @@ def _compile_local_recipe(
                 existing = list(merged.get("selections_append", []))
                 existing.extend(val)
                 merged["selections_append"] = existing
+            elif key == "structure_ops_clear" and val:
+                merged.pop("structure_ops_append", None)
+                merged["structure_ops_clear"] = True
+            elif key == "structure_ops_append":
+                existing_ops = list(merged.get("structure_ops_append", []))
+                existing_ops.extend(val)
+                merged["structure_ops_append"] = existing_ops
             elif key == "atom_color":
                 existing_ac = dict(merged.get("atom_color", {}))
                 existing_ac.update(val)
@@ -406,6 +510,8 @@ def _build_recipe_llm_prompt(instruction: str, current_cfg: Any, ctx: Any = None
         "Use \"preset\" for scene presets (screen, screen-4k, publication, publication-4k, cover, minimal).\n"
         "Use \"selections_append\" (list of SelectionRule objects with \"query\") for per-group styling or MOF polyhedra.\n"
         "Use \"selections_clear\": true to clear existing selection rules before appending.\n"
+        "Use \"structure_ops_append\" (list of StructureOp objects with \"op\" in delete|substitute|add_atom|add_molecule) for home-cell structure edits.\n"
+        "Use \"structure_ops_clear\": true to clear existing structure edit ops before appending.\n"
         "Use \"translate\": [tx, ty, tz] as absolute coordinates (right=+X, left=-X, up=+Y, down=-Y, in=+Z, out=-Z).\n"
         f"Current config: {json.dumps(cfg_summary)}\n"
         f"{ctx_line}"
@@ -570,6 +676,14 @@ def evaluate_recipe(
             existing_sels.extend(patch["selections_append"])
             state["selections"] = existing_sels
 
+        # 5. Apply structure_ops_clear BEFORE structure_ops_append
+        if patch.get("structure_ops_clear"):
+            state["structure_ops"] = []
+        if "structure_ops_append" in patch:
+            existing_ops = list(state.get("structure_ops") or [])
+            existing_ops.extend(patch["structure_ops_append"])
+            state["structure_ops"] = existing_ops
+
     return core.RenderConfig.model_validate(state)
 
 
@@ -602,10 +716,16 @@ def format_patch_summary(patch: dict[str, Any]) -> str:
     if "selections_append" in patch:
         n = len(patch["selections_append"])
         parts.append(f"+{n} rule{'s' if n != 1 else ''}")
+    if patch.get("structure_ops_clear"):
+        parts.append("clear-edits")
+    if "structure_ops_append" in patch:
+        n = len(patch["structure_ops_append"])
+        parts.append(f"+{n} edit{'s' if n != 1 else ''}")
     shown = {
         "preset", "orientation", "translate", "light_preset", "shadows",
         "width", "height", "samples", "projection", "unit_cell",
         "selections_clear", "selections_append",
+        "structure_ops_clear", "structure_ops_append",
     }
     for key, val in patch.items():
         if key not in shown:

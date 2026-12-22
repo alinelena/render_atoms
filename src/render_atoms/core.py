@@ -100,7 +100,7 @@ except ImportError:  # pragma: no cover
 
 try:
     import typer
-    from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+    from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 except ImportError:  # pragma: no cover
     typer = None  # type: ignore[assignment]
     BaseModel = object  # type: ignore[assignment,misc]
@@ -108,6 +108,7 @@ except ImportError:  # pragma: no cover
     Field = None  # type: ignore[assignment]
     ValidationError = Exception  # type: ignore[assignment,misc]
     field_validator = None  # type: ignore[assignment]
+    model_validator = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Shared chemistry & styling constants
@@ -1017,6 +1018,7 @@ def _extract_frame_raw(
     expanded_cutoffs: list[float] = []
     expanded_positions: list[np.ndarray] = []
     expanded_home_indices: list[int] = []
+    expanded_is_boundary: list[bool] = []
     seen_coords: set[tuple[int, int, int]] = set()
     for atom_idx, shift in node_order:
         shift_vec = shift[0] * cell[0] + shift[1] * cell[1] + shift[2] * cell[2]
@@ -1033,6 +1035,7 @@ def _extract_frame_raw(
         expanded_cutoffs.append(float(per_atom_cutoffs[atom_idx]))
         expanded_positions.append(pos)
         expanded_home_indices.append(atom_idx)
+        expanded_is_boundary.append(shift != (0, 0, 0))
 
     return {
         "n_home": n_atoms,
@@ -1042,6 +1045,7 @@ def _extract_frame_raw(
         "cutoffs": np.array(expanded_cutoffs, dtype=float),
         "raw_pos": np.vstack(expanded_positions),
         "home_indices": expanded_home_indices,
+        "is_boundary": expanded_is_boundary,
         "metal_has_ligand": metal_has_ligand,
     }
 
@@ -1059,6 +1063,7 @@ def extract_trajectory(
     representation: str = "ball+stick",
     selections: list[Any] | None = None,
     translation: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    structure_ops: list[Any] | None = None,
 ) -> dict:
     """Read one or more frames from any CIF, EXTXYZ, or XYZ file for Blender."""
     import numpy as np
@@ -1076,10 +1081,35 @@ def extract_trajectory(
         if len(at) == 0:
             raise ValueError(f"Structure in {input_path} (frame {i}) contains zero atoms.")
 
-    raw_frames = [
-        _extract_frame_raw(at, repeat=repeat, bond_scale=bond_scale, boundary_mode=boundary_mode)
-        for at in atoms_list
+    enabled_ops = [
+        op for op in (structure_ops or [])
+        if (op.enabled if hasattr(op, "enabled") else (op.get("enabled", True) if isinstance(op, dict) else True))
     ]
+    if enabled_ops:
+        if len(atoms_list) > 1:
+            raise ValueError(
+                "Structure editing currently supports single-frame structures "
+                "(pass --frame N to select one frame)."
+            )
+        from render_atoms.structure_edit import apply_structure_ops
+
+        base_at = atoms_list[0].copy()
+        if repeat is not None and any(base_at.pbc):
+            base_at = base_at.repeat(repeat)
+        edited_at = apply_structure_ops(base_at, enabled_ops, bond_scale=bond_scale)["atoms"]
+        raw_frames = [
+            _extract_frame_raw(
+                edited_at,
+                repeat=None,
+                bond_scale=bond_scale,
+                boundary_mode=boundary_mode,
+            )
+        ]
+    else:
+        raw_frames = [
+            _extract_frame_raw(at, repeat=repeat, bond_scale=bond_scale, boundary_mode=boundary_mode)
+            for at in atoms_list
+        ]
 
     # Global element styles across all frames
     all_symbols: list[str] = []
@@ -1932,6 +1962,66 @@ if typer is not None and ConfigDict is not None:
                 return None
             return str(v).strip().lower()
 
+    class StructureOp(BaseModel):
+        """Non-destructive home-cell atomic structure editing operation."""
+
+        model_config = ConfigDict(extra="forbid")
+
+        op: Literal["delete", "substitute", "add_atom", "add_molecule"]
+        query: Optional[str] = None
+        element: Optional[str] = None
+        molecule: Optional[str] = None
+        molecule_source: Literal["auto", "ase", "file"] = "auto"
+        position: Optional[tuple[float, float, float]] = None
+        coord_mode: Literal["cartesian", "fractional", "relative"] = "cartesian"
+        rotation_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        wrap: bool = True
+        enabled: bool = True
+        name: str = ""
+
+        @model_validator(mode="after")
+        def _validate_op_fields(self) -> "StructureOp":
+            from render_atoms.selections import validate_query
+            from render_atoms.structure_edit import validate_element_symbol
+
+            if self.position is not None and not all(math.isfinite(float(c)) for c in self.position):
+                raise ValueError("StructureOp position must contain finite numbers.")
+            if not all(math.isfinite(float(c)) for c in self.rotation_deg):
+                raise ValueError("StructureOp rotation_deg must contain finite numbers.")
+
+            if self.op == "delete":
+                if not self.query or not self.query.strip():
+                    raise ValueError("delete op requires a non-empty 'query'.")
+                self.query = validate_query(self.query)
+            elif self.op == "substitute":
+                if not self.query or not self.query.strip():
+                    raise ValueError("substitute op requires a non-empty 'query'.")
+                self.query = validate_query(self.query)
+                if not self.element or not self.element.strip():
+                    raise ValueError("substitute op requires a non-empty 'element'.")
+                self.element = validate_element_symbol(self.element)
+            elif self.op == "add_atom":
+                if not self.element or not self.element.strip():
+                    raise ValueError("add_atom op requires a non-empty 'element'.")
+                self.element = validate_element_symbol(self.element)
+                if self.position is None:
+                    raise ValueError("add_atom op requires a 3-element 'position'.")
+                if self.coord_mode == "relative":
+                    if not self.query or not self.query.strip():
+                        raise ValueError("add_atom with coord_mode='relative' requires a non-empty 'query'.")
+                    self.query = validate_query(self.query)
+            elif self.op == "add_molecule":
+                if not self.molecule or not self.molecule.strip():
+                    raise ValueError("add_molecule op requires a non-empty 'molecule' name or path.")
+                self.molecule = self.molecule.strip()
+                if self.position is None:
+                    raise ValueError("add_molecule op requires a 3-element 'position'.")
+                if self.coord_mode == "relative":
+                    if not self.query or not self.query.strip():
+                        raise ValueError("add_molecule with coord_mode='relative' requires a non-empty 'query'.")
+                    self.query = validate_query(self.query)
+            return self
+
     class RenderConfig(BaseModel):
         """Validated configuration schema for rendering CIF/EXTXYZ structures."""
 
@@ -1954,6 +2044,7 @@ if typer is not None and ConfigDict is not None:
         representation: str = "ball+stick"
         atom_color: dict[str, str] = Field(default_factory=dict)
         selections: list[SelectionRule] = Field(default_factory=list)
+        structure_ops: list[StructureOp] = Field(default_factory=list)
         bg_color: str = "studio"
         rotate: tuple[float, float, float] = (0.0, 0.0, 0.0)
         rx: float = 18.0
@@ -2133,6 +2224,14 @@ if typer is not None and ConfigDict is not None:
                 }
                 for lt in raw["lights"]
             ]
+            raw["structure_ops"] = [
+                {
+                    **op,
+                    "position": list(op["position"]) if op.get("position") is not None else None,
+                    "rotation_deg": list(op["rotation_deg"]),
+                }
+                for op in raw.get("structure_ops", [])
+            ]
             return raw
 
 
@@ -2238,6 +2337,7 @@ def run_stage1(cfg: "RenderConfig") -> None:
         representation=cfg.representation,
         selections=cfg.selections,
         translation=cfg.translate,
+        structure_ops=cfg.structure_ops,
     )
     data["bg"] = bg
     data["view_dir"] = view_dir
@@ -3597,6 +3697,14 @@ if typer is not None:
             Optional[Path],
             typer.Option("--save-recipe", metavar="PATH", help="Save the active recipe tape (steps) to a YAML/JSON file without exiting."),
         ] = None,
+        edit: Annotated[
+            Optional[list[str]],
+            typer.Option("--edit", metavar="SPEC", help="Home-cell structure edit op: 'delete: QUERY', 'substitute: QUERY -> El', 'add-atom: El @ x,y,z ...', or 'add-mol: NAME_OR_PATH @ x,y,z ...' (repeatable)."),
+        ] = None,
+        save_structure_path: Annotated[
+            Optional[Path],
+            typer.Option("--save-structure", metavar="PATH", help="Export the edited canonical home-cell structure to a new file (refuses overwriting input)."),
+        ] = None,
         list_presets: Annotated[
             bool,
             typer.Option("--list-presets", help="Print available colour schemes, materials, representations, scenes, and light presets and exit."),
@@ -3888,6 +3996,15 @@ if typer is not None:
                     sel_rules.extend(parsed_agent["rules"])
                 merged["selections"] = sel_rules
 
+            # Merge CLI --edit structure ops on top of config/recipe base_config ops
+            if edit is not None:
+                from render_atoms.structure_edit import parse_cli_edit_spec
+
+                ops_list: list[Any] = list(merged.get("structure_ops") or [])
+                for spec in edit:
+                    ops_list.append(parse_cli_edit_spec(spec))
+                merged["structure_ops"] = ops_list
+
             cfg = RenderConfig.model_validate(merged)
 
             pre_recipe_cfg: Optional[RenderConfig] = None
@@ -3922,6 +4039,24 @@ if typer is not None:
                     combined_steps.append(do_step)
                     cfg = evaluate_recipe(cfg, [do_step], cell=recipe_cell)
 
+            if save_structure_path is not None:
+                from render_atoms.structure_edit import save_edited_structure
+
+                save_res = save_edited_structure(
+                    Path(cfg.input_file),
+                    save_structure_path,
+                    cfg.structure_ops,
+                    repeat=cfg.repeat,
+                    frame_spec=cfg.frame,
+                    bond_scale=cfg.bond_scale,
+                )
+                print(
+                    f"Saved edited structure to {save_res['path']} "
+                    f"({save_res['n_atoms']} atoms, {save_res['formula']})"
+                )
+                if save_res["warning"]:
+                    typer.secho(save_res["warning"], fg=typer.colors.YELLOW, err=True)
+
             if save_recipe_path is not None:
                 from render_atoms.recipe import save_recipe_file
 
@@ -3935,6 +4070,16 @@ if typer is not None:
                 save_config_file(cfg, save_config)
                 raise typer.Exit(code=0)
 
+            if save_structure_path is not None and not any((
+                bool(cfg.output.strip()),
+                bool(cfg.svg_out.strip()),
+                bool(cfg.svg_only),
+                (cfg.blend_out is not None and cfg.blend_out != ""),
+                bool(cfg.export_only),
+                bool(gui),
+            )):
+                raise typer.Exit(code=0)
+
             if gui:
                 from render_atoms.gui import launch_gui
 
@@ -3944,7 +4089,7 @@ if typer is not None:
                         ui_theme=ui_theme,
                         initial_recipe_steps=combined_steps if combined_steps else None,
                         initial_recipe_base_config=(
-                            pre_recipe_cfg.model_dump()
+                            pre_recipe_cfg.to_serializable_dict()
                             if (combined_steps and pre_recipe_cfg is not None)
                             else None
                         ),

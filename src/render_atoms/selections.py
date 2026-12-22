@@ -1941,11 +1941,17 @@ def resolve_frame_styles(
     selections: list[Any],
     non_metals: set[str] | frozenset[str],
     ctx: SelectionContext | None = None,
+    is_boundary: list[bool] | None = None,
 ) -> dict[str, Any]:
     """Apply enabled selection rules in order and return deduplicated style_table + geometry."""
     from render_atoms import core as rm
 
     n_atoms = len(atoms)
+    is_boundary_arr = (
+        [bool(v) for v in is_boundary]
+        if is_boundary is not None and len(is_boundary) == n_atoms
+        else [i >= n_home for i in range(n_atoms)]
+    )
     symbols = [a["symbol"] for a in atoms]
     if ctx is None:
         positions = [a["pos"] for a in atoms]
@@ -2080,6 +2086,8 @@ def resolve_frame_styles(
             "symbol": sym,
             "pos": list(a["pos"]),
             "style_id": sid,
+            "home_index": int(home_indices[i]),
+            "is_boundary": bool(is_boundary_arr[i]),
         })
 
     visible_bonds: list[dict[str, Any]] = []

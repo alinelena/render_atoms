@@ -38,6 +38,7 @@ ApplicationWindow {
         lightsWin.visible = false
         selectionsWin.visible = false
         recipeWin.visible = false
+        editWin.visible = false
         logWin.visible = false
         ctrl.requestQuit()
     }
@@ -105,7 +106,7 @@ ApplicationWindow {
         signal clicked()
 
         implicitHeight: 28
-        implicitWidth: tmbLbl.implicitWidth + 18
+        implicitWidth: tmbLbl.implicitWidth + 14
         radius: 6
         color: tmb.active
                ? (tmbMa.pressed ? win.t.accentPressed : (tmbMa.containsMouse ? win.t.accentHover : win.t.accent))
@@ -3006,6 +3007,898 @@ ApplicationWindow {
     }
 
     Window {
+        id: editWin
+        objectName: "editWin"
+        transientParent: win
+        title: "Structure Editor — render_atoms"
+        width: 620
+        height: 680
+        minimumWidth: 520
+        minimumHeight: 500
+        visible: false
+        color: win.t.surfaceBg
+
+        palette.window: win.t.surfaceBg
+        palette.windowText: win.t.textPrimary
+        palette.base: win.t.inputBg
+        palette.alternateBase: win.t.subtleBg
+        palette.text: win.t.textPrimary
+        palette.button: win.t.subtleBg
+        palette.buttonText: win.t.textPrimary
+        palette.highlight: win.t.accent
+        palette.highlightedText: win.t.onAccent
+        palette.placeholderText: win.t.placeholderText
+        palette.mid: win.t.border
+        palette.dark: win.t.divider
+
+        property var origEditSession: ({})
+        property var dOps: []
+        property int opsRev: 0
+        property string panelError: ""
+        property string saveInfo: ""
+        property bool saveIsError: false
+        property bool queryDirty: false
+
+        Connections {
+            target: ctrl
+            function onPickedAtomsChanged() {
+                editWin.queryDirty = false
+            }
+        }
+
+        function cloneOneOp(o) {
+            var pos = null
+            if (o.position && o.position.length === 3) {
+                pos = [Number(o.position[0]), Number(o.position[1]), Number(o.position[2])]
+            }
+            var rot = [0.0, 0.0, 0.0]
+            if (o.rotation_deg && o.rotation_deg.length === 3) {
+                rot = [Number(o.rotation_deg[0]), Number(o.rotation_deg[1]), Number(o.rotation_deg[2])]
+            }
+            return {
+                op: o.op !== undefined ? String(o.op) : "delete",
+                query: (o.query !== undefined && o.query !== null) ? String(o.query) : null,
+                element: (o.element !== undefined && o.element !== null) ? String(o.element) : null,
+                molecule: (o.molecule !== undefined && o.molecule !== null) ? String(o.molecule) : null,
+                molecule_source: o.molecule_source !== undefined ? String(o.molecule_source) : "auto",
+                position: pos,
+                coord_mode: o.coord_mode !== undefined ? String(o.coord_mode) : "cartesian",
+                rotation_deg: rot,
+                wrap: o.wrap !== undefined ? Boolean(o.wrap) : true,
+                enabled: o.enabled !== undefined ? Boolean(o.enabled) : true,
+                name: o.name !== undefined ? String(o.name) : "",
+                summary: o.summary !== undefined ? String(o.summary) : ""
+            }
+        }
+
+        function cloneOps(arr) {
+            var out = []
+            if (!arr) return out
+            for (var i = 0; i < arr.length; i++) {
+                out.push(cloneOneOp(arr[i]))
+            }
+            return out
+        }
+
+        function setOpsList(newList) {
+            dOps = cloneOps(newList)
+            opsRev = opsRev + 1
+        }
+
+        function commitCandidateOps(cand, successMsg) {
+            var ok = ctrl.applyStructureOps(cand)
+            if (!ok) {
+                panelError = ctrl.errorText
+                return false
+            }
+            setOpsList(ctrl.structureOpsModel)
+            panelError = ""
+            if (successMsg !== undefined && successMsg !== null) {
+                saveInfo = String(successMsg)
+                saveIsError = false
+            }
+            return true
+        }
+
+        function openPanel() {
+            origEditSession = ctrl.snapshotEditSession()
+            panelError = ""
+            saveInfo = ""
+            saveIsError = false
+            queryDirty = false
+            setOpsList(ctrl.structureOpsModel)
+            visible = true
+            raise()
+            requestActivate()
+        }
+
+        function applyDraft() {
+            return commitCandidateOps(dOps, "")
+        }
+
+        function okAndClose() {
+            if (!applyDraft()) return
+            visible = false
+        }
+
+        function cancelAndClose() {
+            ctrl.restoreEditSession(origEditSession)
+            panelError = ""
+            visible = false
+        }
+
+        function parseTriplet(sx, sy, sz, label) {
+            var x = Number(String(sx).trim())
+            var y = Number(String(sy).trim())
+            var z = Number(String(sz).trim())
+            if (String(sx).trim() === "" || String(sy).trim() === "" || String(sz).trim() === ""
+                    || isNaN(x) || isNaN(y) || isNaN(z)
+                    || !isFinite(x) || !isFinite(y) || !isFinite(z)) {
+                panelError = label + " must be three finite numbers."
+                return null
+            }
+            return [x, y, z]
+        }
+
+        function activeQuickQuery() {
+            var typed = String(editQueryInput.text || "").trim()
+            if (ctrl.pickedAtomCount > 0 && !editWin.queryDirty) return ctrl.pickedIndexQuery
+            return typed
+        }
+
+        function doQuickDelete() {
+            var q = activeQuickQuery()
+            if (!q) {
+                panelError = "Pick atoms in the viewport or enter a selection query first."
+                return false
+            }
+            var op = { op: "delete", query: q, enabled: true }
+            var chk = ctrl.validateStructureOp(op)
+            if (!chk || !chk.ok) {
+                panelError = (chk && chk.error) ? chk.error : "Invalid delete operation."
+                return false
+            }
+            var cand = cloneOps(dOps)
+            cand.push(cloneOneOp(chk.op))
+            return commitCandidateOps(cand, "Deleted: " + q)
+        }
+
+        function doQuickSubstitute() {
+            var q = activeQuickQuery()
+            if (!q) {
+                panelError = "Pick atoms in the viewport or enter a selection query first."
+                return false
+            }
+            var el = String(editSubElemInput.text || "").trim()
+            if (!el) {
+                panelError = "Enter a target element symbol (e.g. Co)."
+                return false
+            }
+            var op = { op: "substitute", query: q, element: el, enabled: true }
+            var chk = ctrl.validateStructureOp(op)
+            if (!chk || !chk.ok) {
+                panelError = (chk && chk.error) ? chk.error : "Invalid substitute operation."
+                return false
+            }
+            var cand = cloneOps(dOps)
+            cand.push(cloneOneOp(chk.op))
+            return commitCandidateOps(cand, "Substituted " + q + " -> " + chk.op.element)
+        }
+
+        function doAddFromForm() {
+            var pos = parseTriplet(editPosX.text, editPosY.text, editPosZ.text, "Position")
+            if (!pos) return false
+            var mode = String(editCoordModeCombo.currentText || "cartesian")
+            var anchor = null
+            if (mode === "relative") {
+                anchor = String(editAnchorQueryInput.text || "").trim()
+                if (!anchor) {
+                    panelError = "Relative placement requires an anchor query (or click Use Picked)."
+                    return false
+                }
+            }
+            var kindIdx = editAddKindCombo.currentIndex
+            var op = null
+            if (kindIdx === 0) {
+                var el = String(editAddElemInput.text || "").trim()
+                op = {
+                    op: "add_atom",
+                    element: el,
+                    position: pos,
+                    coord_mode: mode,
+                    query: anchor,
+                    wrap: editWrapChk.checked,
+                    enabled: true
+                }
+            } else {
+                var rot = parseTriplet(editRotX.text, editRotY.text, editRotZ.text, "Rotation")
+                if (!rot) return false
+                var molSpec = (kindIdx === 1)
+                    ? String(editAddMolCombo.editText || "").trim()
+                    : String(editAddFileInput.text || "").trim()
+                var molSrc = (kindIdx === 1) ? "ase" : "file"
+                op = {
+                    op: "add_molecule",
+                    molecule: molSpec,
+                    molecule_source: molSrc,
+                    position: pos,
+                    coord_mode: mode,
+                    query: anchor,
+                    rotation_deg: rot,
+                    wrap: editWrapChk.checked,
+                    enabled: true
+                }
+            }
+            var chk = ctrl.validateStructureOp(op)
+            if (!chk || !chk.ok) {
+                panelError = (chk && chk.error) ? chk.error : "Invalid add operation."
+                return false
+            }
+            var cand = cloneOps(dOps)
+            cand.push(cloneOneOp(chk.op))
+            return commitCandidateOps(cand, "Added: " + chk.summary)
+        }
+
+        function toggleOpEnabled(idx, val) {
+            var cand = cloneOps(dOps)
+            if (idx < 0 || idx >= cand.length) return false
+            cand[idx].enabled = Boolean(val)
+            return commitCandidateOps(cand, "")
+        }
+
+        function moveOp(idx, delta) {
+            var target = idx + delta
+            var cand = cloneOps(dOps)
+            if (idx < 0 || idx >= cand.length || target < 0 || target >= cand.length) return false
+            var tmp = cand[idx]
+            cand[idx] = cand[target]
+            cand[target] = tmp
+            return commitCandidateOps(cand, "")
+        }
+
+        function removeOpAt(idx) {
+            var cand = cloneOps(dOps)
+            if (idx < 0 || idx >= cand.length) return false
+            cand.splice(idx, 1)
+            return commitCandidateOps(cand, "")
+        }
+
+        onClosing: function(close) {
+            if (win.quitting) {
+                close.accepted = true
+                return
+            }
+            close.accepted = false
+            cancelAndClose()
+        }
+
+        FileDialog {
+            id: browseMolDialog
+            title: "Select Molecule / Fragment File"
+            nameFilters: ["Structure files (*.xyz *.extxyz *.cif *.mol *.mol2 *.pdb *.sdf)", "All files (*)"]
+            onAccepted: {
+                editAddFileInput.text = ctrl.urlToPath(selectedFile)
+            }
+        }
+
+        FileDialog {
+            id: saveStructureDialog
+            fileMode: FileDialog.SaveFile
+            title: "Save Edited Structure As"
+            nameFilters: ["CIF (*.cif)", "EXTXYZ (*.extxyz)", "XYZ (*.xyz)", "POSCAR (*POSCAR* *.vasp)", "All files (*)"]
+            onAccepted: {
+                if (!editWin.applyDraft()) return
+                var res = ctrl.saveEditedStructure(selectedFile)
+                if (res && res.ok) {
+                    editWin.panelError = ""
+                    editWin.saveIsError = Boolean(res.warning)
+                    editWin.saveInfo = "Saved " + res.n_atoms + " atoms (" + res.formula + ") to " + res.path
+                        + (res.warning ? (" — " + res.warning) : "")
+                } else {
+                    editWin.saveIsError = true
+                    editWin.saveInfo = (res && res.error) ? res.error : "Failed to save edited structure."
+                }
+            }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 8
+
+            // Multi-frame guard banner
+            Rectangle {
+                id: editMultiFrameBanner
+                objectName: "editMultiFrameBanner"
+                Layout.fillWidth: true
+                visible: ctrl.isMultiFrame
+                color: win.t.warnSoftBg
+                border.color: win.t.warnSoftBorder
+                border.width: win.t.borderWidth
+                radius: 5
+                implicitHeight: mfBannerRow.implicitHeight + 12
+
+                RowLayout {
+                    id: mfBannerRow
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    spacing: 8
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: "Structure editing supports single-frame structures only (set Frame in Structure panel). Active edits are paused."
+                        font.pixelSize: 11
+                        color: win.t.warnSoftText
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Button {
+                        id: editClearAllMultiBtn
+                        objectName: "editClearAllMultiBtn"
+                        text: "Clear All Ops"
+                        font.pixelSize: 11
+                        enabled: true
+                        onClicked: editWin.commitCandidateOps([], "Cleared all structure operations.")
+                    }
+                }
+            }
+
+            // Stoichiometry HUD + view toggles
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    color: ctrl.editClashCount > 0 ? win.t.dangerSoftBg : win.t.subtleBg
+                    border.color: ctrl.editClashCount > 0 ? win.t.dangerSoftBorder : win.t.border
+                    border.width: win.t.borderWidth
+                    radius: 5
+                    implicitHeight: editHudLbl.implicitHeight + 10
+
+                    Label {
+                        id: editHudLbl
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        verticalAlignment: Text.AlignVCenter
+                        text: ctrl.isMultiFrame && ctrl.structureOpCount > 0
+                              ? "Multi-frame: edits paused"
+                              : (ctrl.editHudText !== "" ? ctrl.editHudText : "No edits applied yet")
+                        font.pixelSize: 11
+                        font.weight: Font.Medium
+                        color: ctrl.editClashCount > 0 ? win.t.dangerSoftText : win.t.textPrimary
+                        elide: Text.ElideRight
+                    }
+                }
+
+                CheckBox {
+                    id: editShowDiffChk
+                    objectName: "editShowDiffChk"
+                    text: "Show Diff"
+                    font.pixelSize: 11
+                    checked: ctrl.showDiff
+                    onToggled: ctrl.showDiff = checked
+                }
+
+                CheckBox {
+                    id: editPickModeChk
+                    objectName: "editPickModeChk"
+                    text: "Pick Mode"
+                    font.pixelSize: 11
+                    checked: ctrl.pickMode
+                    onToggled: ctrl.pickMode = checked
+                }
+            }
+
+            // Selection & quick Delete / Substitute
+            Rectangle {
+                Layout.fillWidth: true
+                enabled: !ctrl.isMultiFrame
+                color: win.t.subtleBg
+                border.color: win.t.border
+                border.width: win.t.borderWidth
+                radius: 6
+                implicitHeight: selCardCol.implicitHeight + 16
+
+                ColumnLayout {
+                    id: selCardCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: ctrl.pickedAtomCount > 0
+                                  ? ctrl.pickedSummaryText
+                                  : "Click atoms in viewport (Shift+Click multi) or select by query:"
+                            font.pixelSize: 11
+                            color: ctrl.pickedAtomCount > 0 ? win.t.accentSoftText : win.t.textSecondary
+                            elide: Text.ElideRight
+                        }
+
+                        Button {
+                            id: editClearPickBtn
+                            objectName: "editClearPickBtn"
+                            text: "Clear Pick"
+                            font.pixelSize: 10
+                            implicitHeight: 24
+                            enabled: ctrl.pickedAtomCount > 0
+                            onClicked: ctrl.clearPickedAtoms()
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        TextField {
+                            id: editQueryInput
+                            objectName: "editQueryInput"
+                            Layout.fillWidth: true
+                            font.pixelSize: 11
+                            placeholderText: "Query (e.g. water, metals, index 1-5)"
+                            onTextChanged: editWin.queryDirty = true
+                        }
+
+                        Button {
+                            id: editSelectQueryBtn
+                            objectName: "editSelectQueryBtn"
+                            text: "Select"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            onClicked: {
+                                var res = ctrl.selectAtomsByQuery(editQueryInput.text)
+                                if (!res || !res.ok) {
+                                    editWin.panelError = (res && res.error) ? res.error : "Selection failed."
+                                } else {
+                                    editWin.queryDirty = false
+                                    editWin.panelError = ""
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Button {
+                            id: editDeleteBtn
+                            objectName: "editDeleteBtn"
+                            text: "Delete"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            onClicked: editWin.doQuickDelete()
+                        }
+
+                        Rectangle {
+                            Layout.preferredWidth: win.t.borderWidth
+                            Layout.preferredHeight: 20
+                            color: win.t.divider
+                        }
+
+                        Label {
+                            text: "→ Element:"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                        }
+
+                        TextField {
+                            id: editSubElemInput
+                            objectName: "editSubElemInput"
+                            Layout.preferredWidth: 58
+                            font.pixelSize: 11
+                            placeholderText: "Co"
+                        }
+
+                        Button {
+                            id: editSubBtn
+                            objectName: "editSubBtn"
+                            text: "Substitute"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            onClicked: editWin.doQuickSubstitute()
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+            }
+
+            // Add Atom / Molecule form
+            Rectangle {
+                Layout.fillWidth: true
+                enabled: !ctrl.isMultiFrame
+                color: win.t.subtleBg
+                border.color: win.t.border
+                border.width: win.t.borderWidth
+                radius: 6
+                implicitHeight: addCardCol.implicitHeight + 16
+
+                ColumnLayout {
+                    id: addCardCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: "Add:"
+                            font.pixelSize: 11
+                            font.weight: Font.Medium
+                            color: win.t.textSecondary
+                        }
+
+                        ComboBox {
+                            id: editAddKindCombo
+                            objectName: "editAddKindCombo"
+                            Layout.preferredWidth: 145
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            model: ["Atom", "Molecule (ASE)", "Molecule (File)"]
+                        }
+
+                        Label {
+                            text: "Coords:"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                        }
+
+                        ComboBox {
+                            id: editCoordModeCombo
+                            objectName: "editCoordModeCombo"
+                            Layout.preferredWidth: 108
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            model: ["cartesian", "fractional", "relative"]
+                        }
+
+                        CheckBox {
+                            id: editWrapChk
+                            objectName: "editWrapChk"
+                            text: "Wrap"
+                            font.pixelSize: 11
+                            checked: true
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    // Target input row
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: editAddKindCombo.currentIndex === 0 ? "Element:" : (editAddKindCombo.currentIndex === 1 ? "Molecule:" : "File:")
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                            Layout.preferredWidth: 58
+                        }
+
+                        TextField {
+                            id: editAddElemInput
+                            objectName: "editAddElemInput"
+                            Layout.preferredWidth: 80
+                            font.pixelSize: 11
+                            placeholderText: "e.g. Li"
+                            visible: editAddKindCombo.currentIndex === 0
+                        }
+
+                        ComboBox {
+                            id: editAddMolCombo
+                            objectName: "editAddMolCombo"
+                            Layout.fillWidth: true
+                            implicitHeight: 26
+                            font.pixelSize: 11
+                            editable: true
+                            model: ctrl.builtinMolecules
+                            visible: editAddKindCombo.currentIndex === 1
+                            Component.onCompleted: editText = currentText
+                            onActivated: editText = currentText
+                        }
+
+                        TextField {
+                            id: editAddFileInput
+                            objectName: "editAddFileInput"
+                            Layout.fillWidth: true
+                            font.pixelSize: 11
+                            placeholderText: "Path to .xyz, .cif, .mol, ..."
+                            visible: editAddKindCombo.currentIndex === 2
+                        }
+
+                        Button {
+                            id: editBrowseMolBtn
+                            objectName: "editBrowseMolBtn"
+                            text: "Browse..."
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            visible: editAddKindCombo.currentIndex === 2
+                            onClicked: browseMolDialog.open()
+                        }
+
+                        Item { Layout.fillWidth: true; visible: editAddKindCombo.currentIndex === 0 }
+                    }
+
+                    // Position row
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Label {
+                            text: "Pos (X,Y,Z):"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                            Layout.preferredWidth: 66
+                        }
+                        TextField {
+                            id: editPosX
+                            objectName: "editPosX"
+                            Layout.preferredWidth: 74
+                            font.pixelSize: 11
+                            text: "0.0"
+                        }
+                        TextField {
+                            id: editPosY
+                            objectName: "editPosY"
+                            Layout.preferredWidth: 74
+                            font.pixelSize: 11
+                            text: "0.0"
+                        }
+                        TextField {
+                            id: editPosZ
+                            objectName: "editPosZ"
+                            Layout.preferredWidth: 74
+                            font.pixelSize: 11
+                            text: "0.0"
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        Button {
+                            id: editAddBtn
+                            objectName: "editAddBtn"
+                            text: "Add to Structure"
+                            font.pixelSize: 11
+                            implicitHeight: 26
+                            onClicked: editWin.doAddFromForm()
+                        }
+                    }
+
+                    // Relative anchor row
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        visible: editCoordModeCombo.currentText === "relative"
+
+                        Label {
+                            text: "Anchor:"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                            Layout.preferredWidth: 66
+                        }
+                        TextField {
+                            id: editAnchorQueryInput
+                            objectName: "editAnchorQueryInput"
+                            Layout.fillWidth: true
+                            font.pixelSize: 11
+                            placeholderText: "Anchor query (e.g. index 1 or metals)"
+                        }
+                        Button {
+                            id: editUsePickedAnchorBtn
+                            objectName: "editUsePickedAnchorBtn"
+                            text: "Use Picked"
+                            font.pixelSize: 10
+                            implicitHeight: 24
+                            enabled: ctrl.pickedAtomCount > 0
+                            onClicked: editAnchorQueryInput.text = ctrl.pickedIndexQuery
+                        }
+                    }
+
+                    // Molecule rotation row
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        visible: editAddKindCombo.currentIndex > 0
+
+                        Label {
+                            text: "Rot (deg):"
+                            font.pixelSize: 11
+                            color: win.t.textSecondary
+                            Layout.preferredWidth: 66
+                        }
+                        TextField {
+                            id: editRotX
+                            objectName: "editRotX"
+                            Layout.preferredWidth: 74
+                            font.pixelSize: 11
+                            text: "0.0"
+                        }
+                        TextField {
+                            id: editRotY
+                            objectName: "editRotY"
+                            Layout.preferredWidth: 74
+                            font.pixelSize: 11
+                            text: "0.0"
+                        }
+                        TextField {
+                            id: editRotZ
+                            objectName: "editRotZ"
+                            Layout.preferredWidth: 74
+                            font.pixelSize: 11
+                            text: "0.0"
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+            }
+
+            // Operations list header
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 6
+
+                Label {
+                    text: "Edit Operations (" + editWin.dOps.length + ")"
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                    color: win.t.textMuted
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                    id: editClearOpsBtn
+                    objectName: "editClearOpsBtn"
+                    text: "Clear Ops"
+                    font.pixelSize: 11
+                    implicitHeight: 24
+                    enabled: !ctrl.isMultiFrame && editWin.dOps.length > 0
+                    onClicked: editWin.commitCandidateOps([], "Cleared operations.")
+                }
+            }
+
+            // Vertical edit operation cards
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                color: win.t.windowBg
+                border.color: win.t.border
+                border.width: win.t.borderWidth
+                radius: 4
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: editWin.dOps.length === 0
+                    text: "No structure edits yet.\nPick atoms or enter a query above to delete, substitute, or add atoms/molecules."
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: 12
+                    color: win.t.textMuted
+                }
+
+                ScrollView {
+                    id: editOpsScroll
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    clip: true
+                    visible: editWin.dOps.length > 0
+
+                    ColumnLayout {
+                        width: editOpsScroll.availableWidth
+                        spacing: 6
+
+                        Repeater {
+                            model: editWin.dOps
+
+                            Rectangle {
+                                id: opCard
+                                property int opIdx: index
+                                Layout.fillWidth: true
+                                implicitHeight: opCardRow.implicitHeight + 14
+                                color: win.t.subtleBg
+                                border.color: modelData.enabled ? win.t.border : win.t.divider
+                                border.width: win.t.borderWidth
+                                radius: 6
+                                opacity: modelData.enabled ? 1.0 : 0.65
+
+                                RowLayout {
+                                    id: opCardRow
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 8
+                                    anchors.rightMargin: 8
+                                    spacing: 6
+
+                                    CheckBox {
+                                        checked: Boolean(modelData.enabled)
+                                        enabled: !ctrl.isMultiFrame
+                                        onToggled: editWin.toggleOpEnabled(opCard.opIdx, checked)
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: String(modelData.summary || modelData.op || "")
+                                        font.pixelSize: 11
+                                        color: win.t.textPrimary
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Button {
+                                        text: "↑"
+                                        implicitWidth: 26
+                                        implicitHeight: 24
+                                        enabled: !ctrl.isMultiFrame && opCard.opIdx > 0
+                                        onClicked: editWin.moveOp(opCard.opIdx, -1)
+                                    }
+
+                                    Button {
+                                        text: "↓"
+                                        implicitWidth: 26
+                                        implicitHeight: 24
+                                        enabled: !ctrl.isMultiFrame && opCard.opIdx < editWin.dOps.length - 1
+                                        onClicked: editWin.moveOp(opCard.opIdx, 1)
+                                    }
+
+                                    Button {
+                                        text: "×"
+                                        implicitWidth: 26
+                                        implicitHeight: 24
+                                        enabled: !ctrl.isMultiFrame
+                                        onClicked: editWin.removeOpAt(opCard.opIdx)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Save edited structure row
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Button {
+                    id: saveStructureBtn
+                    objectName: "saveStructureBtn"
+                    text: "Save Structure As..."
+                    font.pixelSize: 11
+                    implicitHeight: 28
+                    enabled: !ctrl.isMultiFrame
+                    onClicked: saveStructureDialog.open()
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: editWin.saveInfo
+                    font.pixelSize: 11
+                    color: editWin.saveIsError ? win.t.warnSoftText : win.t.textSecondary
+                    wrapMode: Text.WordWrap
+                    elide: Text.ElideRight
+                }
+            }
+
+            PopupFooter {
+                errorText: editWin.panelError
+                onCancelClicked: editWin.cancelAndClose()
+                onApplyClicked: editWin.applyDraft()
+                onOkClicked: editWin.okAndClose()
+            }
+        }
+    }
+
+    Window {
         id: logWin
         objectName: "logWin"
         transientParent: win
@@ -3123,9 +4016,9 @@ ApplicationWindow {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 10
-                anchors.rightMargin: 10
-                spacing: 6
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                spacing: 3
 
                 ToolMenuButton {
                     text: "Structure"
@@ -3159,11 +4052,17 @@ ApplicationWindow {
                     active: recipeWin.visible
                     onClicked: win.toggleToolWindow(recipeWin)
                 }
+                ToolMenuButton {
+                    objectName: "editBtn"
+                    text: ctrl.structureOpCount > 0 ? ("Edit (" + ctrl.structureOpCount + ")") : "Edit"
+                    active: editWin.visible
+                    onClicked: win.toggleToolWindow(editWin)
+                }
 
                 ComboBox {
                     id: scenePresetCombo
                     objectName: "scenePresetCombo"
-                    Layout.preferredWidth: 158
+                    Layout.preferredWidth: 116
                     implicitHeight: 28
                     font.pixelSize: 11
                     model: ctrl.scenePresets
@@ -3184,7 +4083,7 @@ ApplicationWindow {
                     color: win.t.divider
                 }
 
-                // Compact Live (VTK) | Blender toggle
+                // Compact Live | Blender toggle
                 Rectangle {
                     color: win.t.subtleBg
                     radius: 6
@@ -3200,7 +4099,7 @@ ApplicationWindow {
 
                         Rectangle {
                             implicitHeight: 22
-                            implicitWidth: liveLbl.implicitWidth + 14
+                            implicitWidth: liveLbl.implicitWidth + 10
                             radius: 4
                             opacity: ctrl.vtkAvailable ? 1.0 : 0.45
                             color: ctrl.previewMode === "live" ? win.t.accent : "transparent"
@@ -3208,7 +4107,7 @@ ApplicationWindow {
                             Label {
                                 id: liveLbl
                                 anchors.centerIn: parent
-                                text: "Live (VTK)"
+                                text: "Live"
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
                                 color: ctrl.previewMode === "live" ? win.t.onAccent : win.t.textSecondary
@@ -3223,7 +4122,7 @@ ApplicationWindow {
 
                         Rectangle {
                             implicitHeight: 22
-                            implicitWidth: blenderLbl.implicitWidth + 14
+                            implicitWidth: blenderLbl.implicitWidth + 10
                             radius: 4
                             color: ctrl.previewMode === "blender" ? win.t.accent : "transparent"
 
@@ -3244,14 +4143,14 @@ ApplicationWindow {
                     }
                 }
 
-                // Quick VTK preview overlay pills (Mat | Lights | Light Pos)
+                // Quick VTK preview overlay pills (Mat | Lights | Light Pos | Axes)
                 RowLayout {
-                    spacing: 4
+                    spacing: 3
                     visible: ctrl.previewMode === "live" && ctrl.vtkAvailable
 
                     Rectangle {
                         implicitHeight: 24
-                        implicitWidth: matPillLbl.implicitWidth + 12
+                        implicitWidth: matPillLbl.implicitWidth + 10
                         radius: 4
                         color: ctrl.reflectMaterials ? win.t.accentSoftBg : win.t.subtleBg
                         border.color: ctrl.reflectMaterials ? win.t.accentSoftBorder : win.t.border
@@ -3273,7 +4172,7 @@ ApplicationWindow {
 
                     Rectangle {
                         implicitHeight: 24
-                        implicitWidth: ltPillLbl.implicitWidth + 12
+                        implicitWidth: ltPillLbl.implicitWidth + 10
                         radius: 4
                         color: ctrl.reflectLights ? win.t.accentSoftBg : win.t.subtleBg
                         border.color: ctrl.reflectLights ? win.t.accentSoftBorder : win.t.border
@@ -3295,7 +4194,7 @@ ApplicationWindow {
 
                     Rectangle {
                         implicitHeight: 24
-                        implicitWidth: posPillLbl.implicitWidth + 12
+                        implicitWidth: posPillLbl.implicitWidth + 10
                         radius: 4
                         color: ctrl.showLights ? win.t.warnSoftBg : win.t.subtleBg
                         border.color: ctrl.showLights ? win.t.warnSoftBorder : win.t.border
@@ -3318,7 +4217,7 @@ ApplicationWindow {
                     Rectangle {
                         objectName: "axesPill"
                         implicitHeight: 24
-                        implicitWidth: axesPillLbl.implicitWidth + 12
+                        implicitWidth: axesPillLbl.implicitWidth + 10
                         radius: 4
                         color: ctrl.showAxes ? win.t.accentSoftBg : win.t.subtleBg
                         border.color: ctrl.showAxes ? win.t.accentSoftBorder : win.t.border
@@ -3343,26 +4242,30 @@ ApplicationWindow {
 
                 Button {
                     text: "Load"
+                    Layout.preferredWidth: 44
                     implicitHeight: 28
                     font.pixelSize: 11
                     onClicked: loadCfgDialog.open()
                 }
                 Button {
                     text: "Save"
+                    Layout.preferredWidth: 44
                     implicitHeight: 28
                     font.pixelSize: 11
                     onClicked: saveCfgDialog.open()
                 }
                 Button {
                     text: "Reset"
+                    Layout.preferredWidth: 48
                     implicitHeight: 28
                     font.pixelSize: 11
                     onClicked: ctrl.resetDefaults()
                 }
                 Button {
                     id: renderBtn
+                    objectName: "renderBtn"
                     text: ctrl.isRendering ? "Cancel" : "Render"
-                    Layout.preferredWidth: 92
+                    Layout.preferredWidth: 72
                     Layout.preferredHeight: 30
                     contentItem: Text {
                         text: renderBtn.text
@@ -3460,15 +4363,25 @@ ApplicationWindow {
                 id: liveDragArea
                 anchors.fill: parent
                 visible: ctrl.previewMode === "live" && ctrl.vtkAvailable
-                cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                cursorShape: pressed ? Qt.ClosedHandCursor : ((editWin.visible || ctrl.pickMode) ? Qt.CrossCursor : Qt.OpenHandCursor)
+                property real pressX: 0
+                property real pressY: 0
                 property real lastX: 0
                 property real lastY: 0
+                property bool dragging: false
                 onPressed: function(mouse) {
+                    pressX = mouse.x
+                    pressY = mouse.y
                     lastX = mouse.x
                     lastY = mouse.y
+                    dragging = false
                 }
                 onPositionChanged: function(mouse) {
                     if (!pressed) return
+                    if (!dragging && (editWin.visible || ctrl.pickMode)) {
+                        if (Math.hypot(mouse.x - pressX, mouse.y - pressY) < 4.0) return
+                    }
+                    dragging = true
                     var dx = mouse.x - lastX
                     var dy = mouse.y - lastY
                     lastX = mouse.x
@@ -3480,11 +4393,65 @@ ApplicationWindow {
                         ctrl.dragRotate(dx, dy, roll)
                     }
                 }
-                onDoubleClicked: ctrl.applyRotationPreset(0, 0, 0)
+                onReleased: function(mouse) {
+                    if ((editWin.visible || ctrl.pickMode) && !dragging) {
+                        ctrl.pickAtomAt(mouse.x, mouse.y, liveImg.width, liveImg.height, (mouse.modifiers & Qt.ShiftModifier) !== 0)
+                    }
+                    dragging = false
+                }
+                onCanceled: dragging = false
+                onDoubleClicked: {
+                    if (editWin.visible || ctrl.pickMode) return
+                    ctrl.applyRotationPreset(0, 0, 0)
+                }
                 onWheel: function(wheel) {
                     var dy = wheel.angleDelta.y
                     if (dy !== 0) {
                         ctrl.zoomBy(dy > 0 ? 1.12 : 1.0 / 1.12)
+                    }
+                }
+            }
+
+            // Top-left floating structure diff / pick HUD pill
+            Rectangle {
+                id: editHudPill
+                objectName: "editHudPill"
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.margins: 10
+                visible: ctrl.previewMode === "live" && (ctrl.structureOpCount > 0 || ctrl.pickedAtomCount > 0)
+                color: ctrl.editClashCount > 0 ? win.t.dangerSoftBg : win.t.pillBg
+                border.color: ctrl.editClashCount > 0 ? win.t.dangerSoftBorder : win.t.border
+                border.width: win.t.borderWidth
+                radius: 5
+                implicitHeight: editHudRow.implicitHeight + 6
+                implicitWidth: Math.min(viewportItem.width * 0.65, editHudRow.implicitWidth + 14)
+
+                RowLayout {
+                    id: editHudRow
+                    anchors.centerIn: parent
+                    spacing: 8
+
+                    Label {
+                        Layout.maximumWidth: Math.max(120, viewportItem.width * 0.5)
+                        text: ctrl.isMultiFrame && ctrl.structureOpCount > 0
+                              ? "Multi-frame: edits paused"
+                              : (ctrl.editHudText !== "" ? ctrl.editHudText : ctrl.pickedSummaryText)
+                        font.pixelSize: 10
+                        font.weight: Font.Medium
+                        color: ctrl.editClashCount > 0 ? win.t.dangerSoftText : win.t.textSecondary
+                        elide: Text.ElideRight
+                    }
+
+                    CheckBox {
+                        id: diffToggleChk
+                        objectName: "diffToggleChk"
+                        text: "Diff"
+                        font.pixelSize: 10
+                        padding: 0
+                        spacing: 3
+                        checked: ctrl.showDiff
+                        onToggled: ctrl.showDiff = checked
                     }
                 }
             }
